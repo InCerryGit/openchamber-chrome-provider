@@ -264,13 +264,12 @@ export class BrowserManager {
   }
 
   getTabViewportSize(tab) {
-    if (this.shouldPreserveExternalViewport()) {
+    if (this.mode === 'cdp') {
+      if (tab?.viewportOverridden && tab?.viewport?.width > 0 && tab?.viewport?.height > 0) {
+        return { width: tab.viewport.width, height: tab.viewport.height };
+      }
       if (tab?.nativeViewport?.width > 0 && tab?.nativeViewport?.height > 0) {
         return { width: tab.nativeViewport.width, height: tab.nativeViewport.height };
-      }
-      // Do not trust stale Playwright page.viewportSize() after Emulation.clearDeviceMetricsOverride.
-      if (tab?.viewportOverridden) {
-        return this.resolveTargetViewportSize();
       }
     }
     const pageViewport = tab?.page?.viewportSize?.();
@@ -281,6 +280,26 @@ export class BrowserManager {
       return { width: tab.nativeViewport.width, height: tab.nativeViewport.height };
     }
     return this.resolveTargetViewportSize();
+  }
+
+  async #applyTabViewportSize(tab, target, modeLabel = null) {
+    if (this.mode === 'cdp') {
+      const cdp = await this.getOrCreateCdpSession(tab);
+      await cdp.send('Emulation.setDeviceMetricsOverride', {
+        width: target.width,
+        height: target.height,
+        deviceScaleFactor: 0,
+        mobile: this.viewportMode === 'mobile',
+      });
+    } else {
+      await tab.page.setViewportSize(target);
+    }
+    tab.viewportOverridden = true;
+    tab.viewport = {
+      mode: modeLabel ?? (this.viewportMode === 'auto' ? this.#inferViewportMode(target.width, target.height) : this.viewportMode),
+      width: target.width,
+      height: target.height,
+    };
   }
 
   async #restoreExternalNativeViewport(tab) {
@@ -297,6 +316,7 @@ export class BrowserManager {
     } catch {
       // Ignore if CDP session cannot clear override or query layout metrics.
     }
+    tab.viewportOverridden = false;
     tab.viewport = null;
     return this.getTabViewportSize(tab);
   }
@@ -1235,17 +1255,11 @@ export class BrowserManager {
       return false;
     }
     const target = this.resolveTargetViewportSize();
-    const current = record.page.viewportSize();
-    if (current && current.width === target.width && current.height === target.height && record.viewport !== null) {
+    const current = this.getTabViewportSize(record);
+    if (current && current.width === target.width && current.height === target.height && (this.mode !== 'cdp' || record.viewportOverridden)) {
       return false;
     }
-    await record.page.setViewportSize(target);
-    record.viewportOverridden = true;
-    record.viewport = {
-      mode: this.viewportMode === 'auto' ? this.#inferViewportMode(target.width, target.height) : this.viewportMode,
-      width: target.width,
-      height: target.height,
-    };
+    await this.#applyTabViewportSize(record, target);
     return true;
   }
 
@@ -1423,16 +1437,11 @@ export class BrowserManager {
     const current = tab.page.viewportSize() ?? tab.viewport;
     if (this.viewportMode === 'auto' && !this.shouldPreserveExternalViewport()) {
       const target = applyZoomToViewport(dims, this.zoomPercent);
-      if (current && current.width === target.width && current.height === target.height) {
+      const effective = this.getTabViewportSize(tab);
+      if (effective && effective.width === target.width && effective.height === target.height && (this.mode !== 'cdp' || tab.viewportOverridden)) {
         return { width: target.width, height: target.height, changed: false };
       }
-      await tab.page.setViewportSize(target);
-      tab.viewportOverridden = true;
-      tab.viewport = {
-        mode: this.#inferViewportMode(target.width, target.height),
-        width: target.width,
-        height: target.height,
-      };
+      await this.#applyTabViewportSize(tab, target, this.#inferViewportMode(target.width, target.height));
       return { width: target.width, height: target.height, changed: true };
     }
 
@@ -1496,12 +1505,7 @@ export class BrowserManager {
     }
     const tab = await this.ensureActiveTab();
     const target = this.resolveTargetViewportSize();
-    await tab.page.setViewportSize(target).catch(() => undefined);
-    tab.viewport = {
-      mode: this.#inferViewportMode(target.width, target.height),
-      width: target.width,
-      height: target.height,
-    };
+    await this.#applyTabViewportSize(tab, target, this.#inferViewportMode(target.width, target.height)).catch(() => undefined);
     return true;
   }
 
@@ -1515,13 +1519,7 @@ export class BrowserManager {
       return this.#restoreExternalNativeViewport(tab);
     }
     const target = this.resolveTargetViewportSize();
-    await tab.page.setViewportSize(target);
-    tab.viewportOverridden = true;
-    tab.viewport = {
-      mode: mode === 'auto' ? this.#inferViewportMode(target.width, target.height) : mode,
-      width: target.width,
-      height: target.height,
-    };
+    await this.#applyTabViewportSize(tab, target, mode === 'auto' ? this.#inferViewportMode(target.width, target.height) : mode);
     return target;
   }
 
@@ -1532,23 +1530,17 @@ export class BrowserManager {
 
     const tab = await this.ensureActiveTab();
     if (this.shouldPreserveExternalViewport()) {
-      const restored = prevZoom !== 100
+      const restored = prevZoom !== 100 || tab.viewportOverridden
         ? await this.#restoreExternalNativeViewport(tab)
         : this.getTabViewportSize(tab);
       return { zoomPercent: this.zoomPercent, changed: prevZoom !== targetZoom, viewport: restored };
     }
 
     const target = this.resolveTargetViewportSize();
-    const current = tab.page.viewportSize();
-    const viewportChanged = !current || current.width !== target.width || current.height !== target.height || tab.viewport === null;
+    const current = this.getTabViewportSize(tab);
+    const viewportChanged = !current || current.width !== target.width || current.height !== target.height || (this.mode === 'cdp' && !tab.viewportOverridden);
     if (viewportChanged) {
-      await tab.page.setViewportSize(target);
-      tab.viewportOverridden = true;
-      tab.viewport = {
-        mode: this.viewportMode === 'auto' ? this.#inferViewportMode(target.width, target.height) : this.viewportMode,
-        width: target.width,
-        height: target.height,
-      };
+      await this.#applyTabViewportSize(tab, target);
     }
     return {
       zoomPercent: this.zoomPercent,
