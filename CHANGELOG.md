@@ -2,6 +2,12 @@
 
 All notable changes to `openchamber-chrome-provider` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **Cross-Platform Idempotent Installer (`scripts/install.mjs` / `bin.openchamber-chrome-provider`)**: Supports `--check`, `--json`, `--no-switch`, `--install-deps`, `--config-dir`, `--openchamber-root`, and `uninstall`; auto-detects `@openchamber/web` to register the extension, grant the `service` capability, and safely update `settings.json` without losing existing user settings.
+- **AI Agent Installation Runbook**: Added copy-paste user prompts and step-by-step Agent installation & smoke-test instructions to both `README.md` and `README.zh-CN.md`.
+
 ## [1.0.0] - 2026-12-30
 
 ### Added

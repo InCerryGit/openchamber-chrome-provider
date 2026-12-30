@@ -69,32 +69,79 @@ Run a real Google Chrome / Chromium instance on your Linux server, WSL2 workstat
 
 ## Installation & Setup
 
-### 1. Clone and build
+### 🤖 Install with an AI Agent (Recommended)
+
+Send this single prompt directly to your AI Agent inside OpenChamber:
+
+> Install and configure `https://github.com/InCerryGit/openchamber-chrome-provider` as my OpenChamber Chrome browser provider following its README Agent Runbook. Ask me before installing any system packages (like Chrome or Xvfb), then run a quick `openchamber_web` smoke test and report the result.
+
+#### Agent Runbook
+
+If you are an AI Agent executing this installation, follow these exact steps:
+
+1. **Clone and install runtime dependencies** into a persistent directory (e.g. `~/.local/share/openchamber-chrome-provider` or `/opt/openchamber-chrome-provider`):
+   ```bash
+   git clone https://github.com/InCerryGit/openchamber-chrome-provider.git ~/.local/share/openchamber-chrome-provider
+   cd ~/.local/share/openchamber-chrome-provider
+   npm install --omit=dev
+   ```
+   *(Prebuilt `service/main.js` and `panel/main.js` bundles are included in the repository; run `npm install && npm run build` only if building from modified source.)*
+
+2. **Run the read-only preflight check**:
+   ```bash
+   node scripts/install.mjs --check --json
+   ```
+   Inspect the JSON output (`ok`, `chromeBinary`, `xvfbPath`, `gpuBackend`, `openchamberRoot`, `nextSteps`).
+
+3. **Handle missing system dependencies (ask user first)**:
+   - If `chromeBinary` is `null` or Linux is missing optional `xvfbPath`, **do not run `sudo` or system package managers without explicit user approval**. Show the user the exact command from `nextSteps` (e.g. `sudo apt-get install -y chromium xvfb`, `brew install --cask google-chrome`, or `winget install Google.Chrome`) and proceed once approved.
+
+4. **Register extension, grant `service` capability, and activate provider** (idempotent):
+   ```bash
+   node scripts/install.mjs --json
+   ```
+   Useful flags:
+   - `--no-switch`: Register the extension without changing `browserProvider` in `settings.json`.
+   - `--config-dir <dir>`: Override OpenChamber's config directory (defaults to `$OPENCHAMBER_CONFIG_DIR`, `%APPDATA%\openchamber` on Windows, or `~/.config/openchamber`).
+   - `--openchamber-root <dir>`: Specify `@openchamber/web` root if auto-detection reports `registered: false`.
+
+5. **Verify end-to-end and report**:
+   - If `registered` is `false`, instruct the user to add `extensionPath` in OpenChamber → **Settings → Extensions** and approve the `service` capability.
+   - Ask the user to reload OpenChamber (or restart the OpenChamber server if the panel has not appeared yet).
+   - Run a smoke test using `openchamber_web`: call `browser.open` on `https://example.com`, verify the page loads without error, then call `browser.close` to close the test tab.
+   - Report `chromeBinary`, `gpuBackend`, `registered`, `switchedProvider`, and the smoke test outcome.
+
+---
+
+### Manual Installation
+
+#### 1. Clone and install dependencies
 
 ```bash
-git clone https://github.com/InCerryGit/openchamber-chrome-provider.git /opt/openchamber-chrome-provider
-cd /opt/openchamber-chrome-provider
-npm install
-npm run build
+git clone https://github.com/InCerryGit/openchamber-chrome-provider.git ~/.local/share/openchamber-chrome-provider
+cd ~/.local/share/openchamber-chrome-provider
+npm install --omit=dev
 ```
 
-### 2. Install in OpenChamber
+#### 2. Register and enable (one command)
 
-1. Open OpenChamber → **Settings → Extensions**.
-2. Add the local directory path (e.g. `/opt/openchamber-chrome-provider`).
-3. Approve the requested `service` and `exec` permissions when prompted.
-
-### 3. Switch the active browser provider
-
-In your OpenChamber `settings.json`, set:
-
-```json
-{
-  "browserProvider": "chrome-provider"
-}
+```bash
+node scripts/install.mjs
 ```
+
+This idempotently registers the extension in OpenChamber's `extensions.json`, grants the `service` capability, and sets `"browserProvider": "chrome-provider"` in `settings.json` while preserving all existing settings.
+
+*(Prefer the UI? Open OpenChamber → **Settings → Extensions**, add the local directory path, approve `service` / `exec` permissions, and set `"browserProvider": "chrome-provider"` in `settings.json`.)*
 
 Reload OpenChamber—the **Chrome** panel will appear in your workspace, and Agent `openchamber_web` calls will route to your persistent Chrome instance.
+
+### Uninstall
+
+```bash
+node scripts/install.mjs uninstall
+```
+
+This unregisters `chrome-provider` and restores `browserProvider` to `"builtin"` (if it was set to `"chrome-provider"`). Your persisted `chrome-profile/` data directory is preserved.
 
 ---
 

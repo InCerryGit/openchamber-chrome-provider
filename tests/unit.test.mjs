@@ -1,5 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import {
+  buildInstallHints,
+  mergeBrowserProviderSetting,
+  parseCliArgs,
+  resolveOpenChamberConfigDir,
+  restoreBrowserProviderSetting,
+} from '../scripts/install.mjs';
 import {
   detectGpuBackend,
   normalizeUserUrl,
@@ -244,4 +255,131 @@ test('config parsing, binary resolution, and GPU backend detection', async () =>
     await detectGpuBackend({ gpuMode: 'off', platform: 'linux' }),
     { requested: false, backend: 'software' },
   );
+});
+
+test('install CLI argument parsing handles commands, flags, and errors', () => {
+  assert.deepEqual(parseCliArgs([]), {
+    command: 'install',
+    check: false,
+    json: false,
+    switchProvider: true,
+    installDeps: false,
+    configDir: null,
+    openchamberRoot: null,
+    help: false,
+  });
+
+  assert.deepEqual(
+    parseCliArgs([
+      'uninstall',
+      '--json',
+      '--no-switch',
+      '--install-deps',
+      '--config-dir',
+      '/tmp/oc-cfg',
+      '--openchamber-root=/tmp/oc-web',
+    ]),
+    {
+      command: 'uninstall',
+      check: false,
+      json: true,
+      switchProvider: false,
+      installDeps: true,
+      configDir: '/tmp/oc-cfg',
+      openchamberRoot: '/tmp/oc-web',
+      help: false,
+    },
+  );
+
+  assert.equal(parseCliArgs(['--check', '--json']).check, true);
+  assert.equal(parseCliArgs(['-h']).help, true);
+  assert.throws(() => parseCliArgs(['--unknown-flag']), /Unknown argument/);
+  assert.throws(() => parseCliArgs(['--config-dir']), /Missing value/);
+  assert.throws(() => parseCliArgs(['install', 'uninstall']), /Unexpected extra command/);
+});
+
+test('install config dir resolution and settings.json merge/restore preserve existing keys', () => {
+  const fakeHome = path.join(os.tmpdir(), 'fake-home');
+  assert.equal(
+    resolveOpenChamberConfigDir({ OPENCHAMBER_CONFIG_DIR: '/tmp/custom-oc' }, 'linux', fakeHome),
+    path.resolve('/tmp/custom-oc'),
+  );
+  assert.equal(
+    resolveOpenChamberConfigDir({}, 'linux', fakeHome),
+    path.join(fakeHome, '.config', 'openchamber'),
+  );
+  assert.equal(
+    resolveOpenChamberConfigDir({}, 'darwin', fakeHome),
+    path.join(fakeHome, '.config', 'openchamber'),
+  );
+  assert.equal(
+    resolveOpenChamberConfigDir({ APPDATA: 'C:\\Users\\tester\\AppData\\Roaming' }, 'win32', 'C:\\Users\\tester'),
+    path.join('C:\\Users\\tester\\AppData\\Roaming', 'openchamber'),
+  );
+
+  const original = JSON.stringify({ theme: 'dark', port: 3000, browserProvider: 'builtin' }, null, 2);
+  const merged = mergeBrowserProviderSetting(original, 'chrome-provider');
+  assert.equal(merged.changed, true);
+  assert.equal(merged.previousProvider, 'builtin');
+  const mergedObj = JSON.parse(merged.text);
+  assert.equal(mergedObj.theme, 'dark');
+  assert.equal(mergedObj.port, 3000);
+  assert.equal(mergedObj.browserProvider, 'chrome-provider');
+
+  const idempotent = mergeBrowserProviderSetting(merged.text, 'chrome-provider');
+  assert.equal(idempotent.changed, false);
+
+  const restored = restoreBrowserProviderSetting(merged.text, 'chrome-provider', 'builtin');
+  assert.equal(restored.changed, true);
+  assert.equal(JSON.parse(restored.text).browserProvider, 'builtin');
+  assert.equal(JSON.parse(restored.text).theme, 'dark');
+
+  // Unrelated provider must not be overwritten during uninstall.
+  const other = JSON.stringify({ browserProvider: 'custom-other' });
+  assert.equal(restoreBrowserProviderSetting(other, 'chrome-provider', 'builtin').changed, false);
+
+  assert.throws(() => mergeBrowserProviderSetting('{ invalid json'), /Invalid JSON/);
+});
+
+test('buildInstallHints produces platform-specific guidance without running sudo', () => {
+  const linuxHints = buildInstallHints('linux', { chrome: true, xvfb: true });
+  assert.equal(linuxHints.length, 2);
+  assert.match(linuxHints[0], /chromium|Google Chrome/i);
+  assert.match(linuxHints[1], /xvfb/i);
+
+  const macHints = buildInstallHints('darwin', { chrome: true, xvfb: true });
+  assert.equal(macHints.length, 1);
+  assert.match(macHints[0], /brew install --cask google-chrome/);
+
+  const winHints = buildInstallHints('win32', { chrome: true, xvfb: false });
+  assert.equal(winHints.length, 1);
+  assert.match(winHints[0], /winget install Google\.Chrome/);
+});
+
+test('install CLI --check --json runs read-only and outputs structured JSON', () => {
+  const tmpConfigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-chrome-check-'));
+  try {
+    const result = spawnSync(
+      process.execPath,
+      [
+        path.resolve('scripts/install.mjs'),
+        '--check',
+        '--json',
+        '--config-dir',
+        tmpConfigDir,
+      ],
+      { encoding: 'utf8' },
+    );
+    assert.ok(result.status === 0 || result.status === 1, `Unexpected exit code: ${result.status}`);
+    const parsed = JSON.parse(result.stdout);
+    assert.equal(parsed.command, 'check');
+    assert.equal(parsed.configDir, tmpConfigDir);
+    assert.equal(typeof parsed.ok, 'boolean');
+    assert.equal(typeof parsed.nodeVersion, 'string');
+    assert.ok(Array.isArray(parsed.nextSteps));
+    // Read-only check must not create files in configDir.
+    assert.deepEqual(fs.readdirSync(tmpConfigDir), []);
+  } finally {
+    fs.rmSync(tmpConfigDir, { recursive: true, force: true });
+  }
 });

@@ -13,6 +13,9 @@
     "url": "https://github.com/InCerryGit/openchamber-chrome-provider/issues"
   },
   "type": "module",
+  "bin": {
+    "openchamber-chrome-provider": "scripts/install.mjs"
+  },
   "keywords": [
     "openchamber",
     "openchamber-extension",

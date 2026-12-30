@@ -67,32 +67,79 @@
 
 ## 安装与启用
 
-### 1. 克隆并构建
+### 🤖 让 AI Agent 一键安装（推荐）
+
+直接将下面这句话发给 OpenChamber 里的 AI Agent 即可：
+
+> 请按照 `https://github.com/InCerryGit/openchamber-chrome-provider` 仓库 README 中的「Agent 执行剧本」帮我安装并启用 `chrome-provider` 浏览器扩展。如果缺少 Chrome 或 Xvfb 等系统级依赖，先询问我同意再安装；完成后用 `openchamber_web` 做一次冒烟测试并汇报结果。
+
+#### Agent 执行剧本（Agent Runbook）
+
+如果你是正在执行安装任务的 AI Agent，请严格按以下步骤操作：
+
+1. **克隆仓库并安装运行依赖**到持久化目录（例如 `~/.local/share/openchamber-chrome-provider` 或 `/opt/openchamber-chrome-provider`）：
+   ```bash
+   git clone https://github.com/InCerryGit/openchamber-chrome-provider.git ~/.local/share/openchamber-chrome-provider
+   cd ~/.local/share/openchamber-chrome-provider
+   npm install --omit=dev
+   ```
+   *（仓库已内置预构建的 `service/main.js` 与 `panel/main.js`；仅修改源码时需要运行 `npm install && npm run build`。）*
+
+2. **执行只读环境体检**：
+   ```bash
+   node scripts/install.mjs --check --json
+   ```
+   检查返回的 JSON 字段（`ok`、`chromeBinary`、`xvfbPath`、`gpuBackend`、`openchamberRoot`、`nextSteps`）。
+
+3. **处理缺失的系统依赖（先征求用户同意）**：
+   - 若 `chromeBinary` 为 `null`，或 Linux 环境缺少可选的 `xvfbPath`，**不要在未获用户明确批准前执行 `sudo` 或系统包管理器命令**。请向用户展示 `nextSteps` 中的精确命令（如 `sudo apt-get install -y chromium xvfb`、`brew install --cask google-chrome`、`winget install Google.Chrome`），获得同意后再安装。
+
+4. **一键注册扩展、授权 `service` 权限并切换 Provider**（支持重复执行，幂等安全）：
+   ```bash
+   node scripts/install.mjs --json
+   ```
+   常用参数：
+   - `--no-switch`：仅注册扩展，不修改 `settings.json` 中的 `browserProvider`。
+   - `--config-dir <dir>`：自定义 OpenChamber 配置目录（默认读取 `$OPENCHAMBER_CONFIG_DIR`，Windows 为 `%APPDATA%\openchamber`，其余为 `~/.config/openchamber`）。
+   - `--openchamber-root <dir>`：若自动探测未找到 `@openchamber/web`（返回 `registered: false`），可手动指定路径。
+
+5. **端到端冒烟验证与汇报**：
+   - 若 `registered` 为 `false`，提示用户在 OpenChamber → **Settings → Extensions** 中添加 `extensionPath` 并批准 `service` 权限。
+   - 提示用户刷新 OpenChamber 页面（若面板尚未出现，重启 OpenChamber 服务）。
+   - 使用 `openchamber_web` 做冒烟测试：调用 `browser.open` 打开 `https://example.com`，确认成功加载后调用 `browser.close` 关闭测试标签。
+   - 向用户汇报探测到的 `chromeBinary`、`gpuBackend`、注册与切换状态以及冒烟测试结果。
+
+---
+
+### 手动安装
+
+#### 1. 克隆并安装依赖
 
 ```bash
-git clone https://github.com/InCerryGit/openchamber-chrome-provider.git /opt/openchamber-chrome-provider
-cd /opt/openchamber-chrome-provider
-npm install
-npm run build
+git clone https://github.com/InCerryGit/openchamber-chrome-provider.git ~/.local/share/openchamber-chrome-provider
+cd ~/.local/share/openchamber-chrome-provider
+npm install --omit=dev
 ```
 
-### 2. 在 OpenChamber 中加载扩展
+#### 2. 一键注册并启用
 
-1. 打开 OpenChamber → **Settings → Extensions**。
-2. 选择本地目录安装，填入扩展目录路径（例如 `/opt/openchamber-chrome-provider`）。
-3. 按提示批准 `service` 与 `exec` 权限。
-
-### 3. 切换默认浏览器 Provider
-
-在 OpenChamber 的 `settings.json` 中配置：
-
-```json
-{
-  "browserProvider": "chrome-provider"
-}
+```bash
+node scripts/install.mjs
 ```
+
+脚本会自动向 OpenChamber 的 `extensions.json` 注册该扩展、授予 `service` 权限，并在无损保留原配置的前提下将 `settings.json` 的 `browserProvider` 切换为 `"chrome-provider"`。
+
+*（也可以通过 UI 手动添加：打开 OpenChamber → **Settings → Extensions**，填入本地目录路径，批准 `service` / `exec` 权限，并在 `settings.json` 中设置 `"browserProvider": "chrome-provider"`。）*
 
 刷新页面即可在侧边栏看到 **Chrome** 面板，且 Agent 调用 `openchamber_web` 时会自动路由到该持久化 Chrome。
+
+### 卸载
+
+```bash
+node scripts/install.mjs uninstall
+```
+
+该命令会注销 `chrome-provider` 并在 `browserProvider` 为 `"chrome-provider"` 时恢复为 `"builtin"`，同时保留你的持久化 `chrome-profile/` 用户数据目录。
 
 ---
 
