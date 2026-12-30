@@ -7,13 +7,17 @@ import { spawnSync } from 'node:child_process';
 import {
   buildInstallHints,
   mergeBrowserProviderSetting,
+  mergeProviderConfig,
   parseCliArgs,
   resolveOpenChamberConfigDir,
   restoreBrowserProviderSetting,
 } from '../scripts/install.mjs';
 import {
   detectGpuBackend,
+  extractCdpTarget,
+  normalizeCdpUrl,
   normalizeUserUrl,
+  normalizeViewerUrl,
   parseExtraArgs,
   parseGpuMode,
   parseHeadlessMode,
@@ -21,8 +25,10 @@ import {
   readChromeConfig,
   resolveChromeBinary,
   sanitizeDownloadFilename,
+  sanitizeUrlForDisplay,
 } from '../src/service/config.js';
 import {
+  BrowserManager,
   clampClientDpr,
   computeLogicalSurfaceSize,
   normalizeSurfaceDimensions,
@@ -63,22 +69,30 @@ test('sanitizeDownloadFilename prevents path traversal and illegal characters', 
   assert.ok(sanitized.endsWith('.gz'));
 });
 
-test('checkFrameSeqStaleness rejects previous tab/viewport frames with 409 and accepts current epoch', () => {
+test('checkFrameSeqStaleness rejects previous tab only within guard window and never deadlocks on viewport resize', () => {
   const history = new Map([
     [10, { seq: 10, tabId: 'tab-1', viewportGen: 1, width: 800, height: 600 }],
     [15, { seq: 15, tabId: 'tab-2', viewportGen: 2, width: 800, height: 600 }],
     [18, { seq: 18, tabId: 'tab-2', viewportGen: 3, width: 390, height: 844 }],
   ]);
+  const latest = { seq: 18, tabId: 'tab-2', viewportGen: 3, width: 390, height: 844 };
+  const now = 10_000;
 
+  // Exact current tab + viewportGen match.
   const valid = checkFrameSeqStaleness({
     frameSeq: 18,
     activeTabId: 'tab-2',
     viewportGen: 3,
     currentEpochFirstSeq: 18,
     frameHistory: history,
+    latestFrame: latest,
+    lastTabSwitchAt: now - 200,
+    now,
   });
-  assert.equal(valid.seq, 18);
+  assert.equal(valid.frameMeta.seq, 18);
+  assert.equal(valid.needsRefreshFrame, false);
 
+  // Previous tab within 1500ms guard window -> 409.
   assert.throws(
     () =>
       checkFrameSeqStaleness({
@@ -87,23 +101,42 @@ test('checkFrameSeqStaleness rejects previous tab/viewport frames with 409 and a
         viewportGen: 3,
         currentEpochFirstSeq: 18,
         frameHistory: history,
+        latestFrame: latest,
+        lastTabSwitchAt: now - 500,
+        now,
       }),
     (err) => err instanceof StaleInputError && err.statusCode === 409,
   );
 
-  assert.throws(
-    () =>
-      checkFrameSeqStaleness({
-        frameSeq: 15,
-        activeTabId: 'tab-2',
-        viewportGen: 3,
-        currentEpochFirstSeq: 18,
-        frameHistory: history,
-      }),
-    (err) => err instanceof StaleInputError && err.statusCode === 409,
-  );
+  // Previous tab AFTER 1500ms guard window -> no deadlock, allow with refresh frame.
+  const afterGuard = checkFrameSeqStaleness({
+    frameSeq: 10,
+    activeTabId: 'tab-2',
+    viewportGen: 3,
+    currentEpochFirstSeq: 18,
+    frameHistory: history,
+    latestFrame: latest,
+    lastTabSwitchAt: now - 2_000,
+    now,
+  });
+  assert.equal(afterGuard.frameMeta, latest);
+  assert.equal(afterGuard.needsRefreshFrame, true);
 
-  // Evicted seq older than currentEpochFirstSeq must be rejected.
+  // Same tab with changed viewportGen -> never 409; maps safely and requests refresh frame.
+  const afterResize = checkFrameSeqStaleness({
+    frameSeq: 15,
+    activeTabId: 'tab-2',
+    viewportGen: 3,
+    currentEpochFirstSeq: 18,
+    frameHistory: history,
+    latestFrame: latest,
+    lastTabSwitchAt: now - 200,
+    now,
+  });
+  assert.equal(afterResize.frameMeta, latest);
+  assert.equal(afterResize.needsRefreshFrame, true);
+
+  // Evicted seq older than currentEpochFirstSeq inside tab-switch guard -> 409.
   assert.throws(
     () =>
       checkFrameSeqStaleness({
@@ -112,23 +145,68 @@ test('checkFrameSeqStaleness rejects previous tab/viewport frames with 409 and a
         viewportGen: 3,
         currentEpochFirstSeq: 18,
         frameHistory: history,
+        latestFrame: latest,
+        lastTabSwitchAt: now - 300,
+        now,
       }),
     (err) => err instanceof StaleInputError && err.statusCode === 409,
   );
 
+  // Evicted seq outside tab-switch guard -> no deadlock.
+  const evictedLater = checkFrameSeqStaleness({
+    frameSeq: 3,
+    activeTabId: 'tab-2',
+    viewportGen: 3,
+    currentEpochFirstSeq: 18,
+    frameHistory: history,
+    latestFrame: latest,
+    lastTabSwitchAt: now - 5_000,
+    now,
+  });
+  assert.equal(evictedLater.frameMeta, latest);
+  assert.equal(evictedLater.needsRefreshFrame, true);
+
   // Missing frameSeq falls back to latestFrame without throwing.
-  const latest = { seq: 18, tabId: 'tab-2', viewportGen: 3, width: 390, height: 844 };
-  assert.equal(
-    checkFrameSeqStaleness({
-      frameSeq: null,
-      activeTabId: 'tab-2',
-      viewportGen: 3,
-      currentEpochFirstSeq: 18,
-      frameHistory: history,
-      latestFrame: latest,
-    }),
-    latest,
-  );
+  const missing = checkFrameSeqStaleness({
+    frameSeq: null,
+    activeTabId: 'tab-2',
+    viewportGen: 3,
+    currentEpochFirstSeq: 18,
+    frameHistory: history,
+    latestFrame: latest,
+  });
+  assert.equal(missing.frameMeta, latest);
+  assert.equal(missing.needsRefreshFrame, false);
+});
+
+test('applyHostSurfaceResize returns changed: false when logical dimensions are unchanged', async () => {
+  const manager = new BrowserManager({});
+  manager.clientDpr = 2;
+  let setViewportCalls = 0;
+  let currentViewport = { width: 640, height: 400 };
+  const fakeTab = {
+    id: 'tab-1',
+    viewport: { mode: 'custom', width: 640, height: 400 },
+    page: {
+      viewportSize: () => currentViewport,
+      setViewportSize: async (next) => {
+        setViewportCalls += 1;
+        currentViewport = { ...next };
+      },
+      isClosed: () => false,
+    },
+  };
+  manager.ensureActiveTab = async () => fakeTab;
+
+  // 1280x800 @ DPR=2 -> 640x400 logical (same as current)
+  const unchanged = await manager.applyHostSurfaceResize(1280, 800);
+  assert.deepEqual(unchanged, { width: 640, height: 400, changed: false });
+  assert.equal(setViewportCalls, 0);
+
+  // 1600x900 @ DPR=2 -> 800x450 logical (changed)
+  const changed = await manager.applyHostSurfaceResize(1600, 900);
+  assert.deepEqual(changed, { width: 800, height: 450, changed: true });
+  assert.equal(setViewportCalls, 1);
 });
 
 test('isSensitiveFieldMeta identifies passwords, OTPs, and card inputs', () => {
@@ -266,6 +344,9 @@ test('install CLI argument parsing handles commands, flags, and errors', () => {
     installDeps: false,
     configDir: null,
     openchamberRoot: null,
+    cdpUrl: null,
+    viewerUrl: null,
+    clearCdp: false,
     help: false,
   });
 
@@ -278,6 +359,10 @@ test('install CLI argument parsing handles commands, flags, and errors', () => {
       '--config-dir',
       '/tmp/oc-cfg',
       '--openchamber-root=/tmp/oc-web',
+      '--cdp-url',
+      'http://127.0.0.1:9222',
+      '--viewer-url=https://browser.example.com',
+      '--clear-cdp',
     ]),
     {
       command: 'uninstall',
@@ -287,6 +372,9 @@ test('install CLI argument parsing handles commands, flags, and errors', () => {
       installDeps: true,
       configDir: '/tmp/oc-cfg',
       openchamberRoot: '/tmp/oc-web',
+      cdpUrl: 'http://127.0.0.1:9222',
+      viewerUrl: 'https://browser.example.com',
+      clearCdp: true,
       help: false,
     },
   );
@@ -382,4 +470,64 @@ test('install CLI --check --json runs read-only and outputs structured JSON', ()
   } finally {
     fs.rmSync(tmpConfigDir, { recursive: true, force: true });
   }
+});
+
+test('config.json persistence, env priority, and URL sanitization work for CDP mode', () => {
+  const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oc-chrome-cfg-'));
+  try {
+    fs.writeFileSync(
+      path.join(tmpDataDir, 'config.json'),
+      JSON.stringify({
+        cdpUrl: 'http://user:secret@127.0.0.1:9222/',
+        viewerUrl: 'https://browser.example.com/desktop',
+      }),
+      'utf8',
+    );
+
+    const fromFile = readChromeConfig({}, { dataDir: tmpDataDir });
+    assert.equal(fromFile.mode, 'cdp');
+    assert.equal(fromFile.cdpUrl, 'http://user:secret@127.0.0.1:9222');
+    assert.equal(fromFile.cdpTarget, '127.0.0.1:9222');
+    assert.equal(fromFile.viewerUrl, 'https://browser.example.com/desktop');
+
+    // Environment variables override config.json.
+    const fromEnv = readChromeConfig(
+      {
+        OPENCHAMBER_CHROME_CDP_URL: 'ws://127.0.0.1:9333/devtools/browser/abc',
+        OPENCHAMBER_CHROME_VIEWER_URL: 'https://override.example.com/',
+      },
+      { dataDir: tmpDataDir },
+    );
+    assert.equal(fromEnv.mode, 'cdp');
+    assert.equal(fromEnv.cdpUrl, 'ws://127.0.0.1:9333/devtools/browser/abc');
+    assert.equal(fromEnv.cdpTarget, '127.0.0.1:9333');
+    assert.equal(fromEnv.viewerUrl, 'https://override.example.com/');
+
+    assert.equal(sanitizeUrlForDisplay('http://alice:pass123@127.0.0.1:9222/'), 'http://127.0.0.1:9222');
+    assert.equal(extractCdpTarget('http://alice:pass123@127.0.0.1:9222/'), '127.0.0.1:9222');
+    assert.throws(() => normalizeCdpUrl('ftp://127.0.0.1:9222'), /Unsupported CDP URL protocol/);
+    assert.throws(() => normalizeViewerUrl('javascript:alert(1)'), /Unsupported viewer URL protocol/);
+  } finally {
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
+  }
+});
+
+test('mergeProviderConfig updates cdpUrl/viewerUrl, preserves unknown keys, and supports --clear-cdp', () => {
+  const initial = JSON.stringify({ customNote: 'keep-me' }, null, 2);
+  const updated = mergeProviderConfig(initial, {
+    cdpUrl: 'http://127.0.0.1:9222/',
+    viewerUrl: 'https://browser.example.com/',
+  });
+  assert.equal(updated.changed, true);
+  assert.deepEqual(JSON.parse(updated.text), {
+    customNote: 'keep-me',
+    cdpUrl: 'http://127.0.0.1:9222',
+    viewerUrl: 'https://browser.example.com/',
+  });
+
+  const cleared = mergeProviderConfig(updated.text, { clearCdp: true });
+  assert.equal(cleared.changed, true);
+  assert.deepEqual(JSON.parse(cleared.text), {
+    customNote: 'keep-me',
+  });
 });

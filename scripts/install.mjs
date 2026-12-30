@@ -4,7 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { detectGpuBackend, readChromeConfig, resolveChromeBinary } from '../src/service/config.js';
+import {
+  detectGpuBackend,
+  extractCdpTarget,
+  normalizeCdpUrl,
+  normalizeViewerUrl,
+  readChromeConfig,
+  resolveChromeBinary,
+} from '../src/service/config.js';
 
 export const GUEST_ID = 'chrome-provider';
 const MIN_NODE_MAJOR = 20;
@@ -22,6 +29,9 @@ export function parseCliArgs(argv) {
     installDeps: false,
     configDir: null,
     openchamberRoot: null,
+    cdpUrl: null,
+    viewerUrl: null,
+    clearCdp: false,
     help: false,
   };
 
@@ -45,6 +55,8 @@ export function parseCliArgs(argv) {
       options.switchProvider = false;
     } else if (arg === '--install-deps') {
       options.installDeps = true;
+    } else if (arg === '--clear-cdp') {
+      options.clearCdp = true;
     } else if (arg === '--help' || arg === '-h') {
       options.help = true;
     } else if (arg === '--config-dir') {
@@ -73,12 +85,83 @@ export function parseCliArgs(argv) {
         throw new Error('Missing value for --openchamber-root');
       }
       options.openchamberRoot = value;
+    } else if (arg === '--cdp-url') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('--')) {
+        throw new Error('Missing value for --cdp-url');
+      }
+      options.cdpUrl = value;
+      i += 1;
+    } else if (arg.startsWith('--cdp-url=')) {
+      const value = arg.slice('--cdp-url='.length);
+      if (!value) {
+        throw new Error('Missing value for --cdp-url');
+      }
+      options.cdpUrl = value;
+    } else if (arg === '--viewer-url') {
+      const value = argv[i + 1];
+      if (!value || value.startsWith('--')) {
+        throw new Error('Missing value for --viewer-url');
+      }
+      options.viewerUrl = value;
+      i += 1;
+    } else if (arg.startsWith('--viewer-url=')) {
+      const value = arg.slice('--viewer-url='.length);
+      if (!value) {
+        throw new Error('Missing value for --viewer-url');
+      }
+      options.viewerUrl = value;
     } else {
       throw new Error(`Unknown argument: ${arg}`);
     }
   }
 
   return options;
+}
+
+export function resolveGuestDataDir(configDir) {
+  return path.join(configDir, 'guest-data', GUEST_ID);
+}
+
+export function mergeProviderConfig(existingJsonText, { cdpUrl = null, viewerUrl = null, clearCdp = false } = {}) {
+  const trimmed = String(existingJsonText ?? '').trim();
+  let parsed = {};
+  if (trimmed) {
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (error) {
+      throw new Error(`Invalid JSON in config.json: ${error.message}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Expected config.json root to be a JSON object');
+    }
+  }
+
+  const next = { ...parsed };
+  if (clearCdp) {
+    delete next.cdpUrl;
+    delete next.viewerUrl;
+  }
+  if (cdpUrl !== null) {
+    const normalized = normalizeCdpUrl(cdpUrl);
+    if (normalized) {
+      next.cdpUrl = normalized;
+    } else {
+      delete next.cdpUrl;
+    }
+  }
+  if (viewerUrl !== null) {
+    const normalized = normalizeViewerUrl(viewerUrl);
+    if (normalized) {
+      next.viewerUrl = normalized;
+    } else {
+      delete next.viewerUrl;
+    }
+  }
+
+  const text = `${JSON.stringify(next, null, 2)}\n`;
+  const changed = trimmed !== text.trim();
+  return { text, changed, config: next };
 }
 
 export function resolveOpenChamberConfigDir(
@@ -259,11 +342,68 @@ export function detectOpenChamberRoot(options = {}, env = process.env, platform 
   return null;
 }
 
+async function probeCdpEndpoint(cdpUrl) {
+  if (!cdpUrl) {
+    return null;
+  }
+  let parsed;
+  try {
+    parsed = new URL(cdpUrl);
+  } catch (error) {
+    return { reachable: false, error: error.message };
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return { reachable: null, note: 'WebSocket CDP endpoint not probed via HTTP.' };
+  }
+
+  const versionUrl = `${cdpUrl.replace(/\/+$/, '')}/json/version`;
+  try {
+    const res = await fetch(versionUrl, { signal: AbortSignal.timeout(4_000) });
+    if (!res.ok) {
+      return { reachable: false, status: res.status, error: `HTTP ${res.status}` };
+    }
+    const data = await res.json();
+    return {
+      reachable: true,
+      browser: typeof data?.Browser === 'string' ? data.Browser : null,
+      protocolVersion: typeof data?.['Protocol-Version'] === 'string' ? data['Protocol-Version'] : null,
+    };
+  } catch (error) {
+    return {
+      reachable: false,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
 async function inspectEnvironment({ repoRoot = REPO_ROOT, options = {}, env = process.env } = {}) {
   const nodeVersion = process.versions.node;
   const nodeMajor = Number.parseInt(nodeVersion.split('.')[0], 10);
   const nodeOk = Number.isFinite(nodeMajor) && nodeMajor >= MIN_NODE_MAJOR;
-  const chromeConfig = readChromeConfig(env);
+
+  const configDir = options.configDir
+    ? path.resolve(options.configDir)
+    : resolveOpenChamberConfigDir(env, process.platform, os.homedir());
+  const guestDataDir = resolveGuestDataDir(configDir);
+  const providerConfigPath = path.join(guestDataDir, 'config.json');
+  const chromeConfig = readChromeConfig(env, { dataDir: guestDataDir });
+
+  // Preview effective CDP / viewer URL if CLI flags are passed.
+  let effectiveCdpUrl = chromeConfig.cdpUrl;
+  let effectiveViewerUrl = chromeConfig.viewerUrl;
+  if (options.clearCdp) {
+    effectiveCdpUrl = '';
+    effectiveViewerUrl = null;
+  }
+  if (options.cdpUrl !== null && options.cdpUrl !== undefined) {
+    effectiveCdpUrl = normalizeCdpUrl(options.cdpUrl);
+  }
+  if (options.viewerUrl !== null && options.viewerUrl !== undefined) {
+    effectiveViewerUrl = normalizeViewerUrl(options.viewerUrl) || null;
+  }
+  const mode = effectiveCdpUrl ? 'cdp' : 'local';
+  const cdpTarget = effectiveCdpUrl ? extractCdpTarget(effectiveCdpUrl) : null;
+  const cdpProbe = effectiveCdpUrl ? await probeCdpEndpoint(effectiveCdpUrl) : null;
 
   let chromeBinary = null;
   let chromeError = null;
@@ -277,11 +417,12 @@ async function inspectEnvironment({ repoRoot = REPO_ROOT, options = {}, env = pr
   }
 
   const xvfbPath = process.platform === 'linux' ? findCommand('Xvfb', process.platform) : null;
+  const dockerPath = findCommand('docker', process.platform);
   const gpuInfo = await detectGpuBackend({
     gpuMode: chromeConfig.gpuMode,
     platform: process.platform,
   });
-  const gpuBackend = gpuInfo.backend;
+  const gpuBackend = mode === 'cdp' ? 'external-cdp' : gpuInfo.backend;
 
   const serviceBuilt = fs.existsSync(path.join(repoRoot, 'service', 'main.js'));
   const panelBuilt = fs.existsSync(path.join(repoRoot, 'panel', 'main.js'));
@@ -289,15 +430,20 @@ async function inspectEnvironment({ repoRoot = REPO_ROOT, options = {}, env = pr
     path.join(repoRoot, 'node_modules', 'playwright-core', 'package.json'),
   );
 
-  const configDir = options.configDir
-    ? path.resolve(options.configDir)
-    : resolveOpenChamberConfigDir(env, process.platform, os.homedir());
   const openchamberRoot = detectOpenChamberRoot(options, env, process.platform);
 
-  const hints = buildInstallHints(process.platform, {
-    chrome: !chromeBinary,
-    xvfb: process.platform === 'linux' && !xvfbPath,
-  });
+  const hints = mode === 'local'
+    ? buildInstallHints(process.platform, {
+      chrome: !chromeBinary,
+      xvfb: process.platform === 'linux' && !xvfbPath,
+    })
+    : [];
+
+  if (mode === 'cdp' && cdpProbe && cdpProbe.reachable === false) {
+    hints.push(
+      `CDP endpoint (${cdpTarget || effectiveCdpUrl}) is not reachable: ${cdpProbe.error}. Make sure your external/Docker Chrome is running.`,
+    );
+  }
 
   if (!playwrightInstalled) {
     hints.push(
@@ -314,10 +460,17 @@ async function inspectEnvironment({ repoRoot = REPO_ROOT, options = {}, env = pr
     platform: process.platform,
     extensionPath: repoRoot,
     configDir,
+    providerConfigPath,
+    providerConfigExists: fs.existsSync(providerConfigPath),
+    mode,
+    cdpTarget,
+    viewerUrl: effectiveViewerUrl,
+    cdpProbe,
     openchamberRoot,
     chromeBinary,
     chromeError,
     xvfbPath,
+    dockerPath,
     gpuBackend,
     serviceBuilt,
     panelBuilt,
@@ -338,6 +491,9 @@ Options:
   --json                   Output machine-readable JSON
   --no-switch              Do not modify settings.json browserProvider
   --install-deps           Automatically run \`npm install --omit=dev\` if playwright-core is missing
+  --cdp-url <url>          Connect to an external Chrome CDP endpoint (persisted in guest-data/chrome-provider/config.json)
+  --viewer-url <url>       Optional full Chrome viewer URL (e.g. Selkies HTTPS URL) shown in the toolbar
+  --clear-cdp              Remove cdpUrl and viewerUrl from config.json and switch back to local mode
   --config-dir <dir>       Override OpenChamber config directory (default: $OPENCHAMBER_CONFIG_DIR or ~/.config/openchamber)
   --openchamber-root <dir> Override @openchamber/web installation root
   -h, --help               Show this help message
@@ -351,14 +507,31 @@ function formatHumanReport(report) {
   lines.push(`  Extension path:   ${report.extensionPath}`);
   lines.push(`  Config dir:       ${report.configDir}`);
   lines.push(`  Node.js:          v${report.nodeVersion}`);
-  if ('chromeBinary' in report) {
+  if ('mode' in report) {
+    lines.push(`  Browser mode:     ${report.mode}${report.cdpTarget ? ` (${report.cdpTarget})` : ''}`);
+  }
+  if (report.viewerUrl) {
+    lines.push(`  Viewer URL:       ${report.viewerUrl}`);
+  }
+  if (report.cdpProbe) {
+    const status = report.cdpProbe.reachable === true
+      ? `reachable (${report.cdpProbe.browser || 'Chrome'})`
+      : report.cdpProbe.reachable === false
+        ? `unreachable (${report.cdpProbe.error})`
+        : report.cdpProbe.note;
+    lines.push(`  CDP probe:        ${status}`);
+  }
+  if ('chromeBinary' in report && report.mode !== 'cdp') {
     lines.push(`  Chrome binary:    ${report.chromeBinary || 'NOT FOUND'}`);
   }
   if ('gpuBackend' in report && report.gpuBackend) {
     lines.push(`  GPU backend:      ${report.gpuBackend}`);
   }
-  if (report.platform === 'linux' && 'xvfbPath' in report) {
+  if (report.platform === 'linux' && 'xvfbPath' in report && report.mode !== 'cdp') {
     lines.push(`  Xvfb:             ${report.xvfbPath || 'not installed (will use headless)'}`);
+  }
+  if ('dockerPath' in report) {
+    lines.push(`  Docker CLI:       ${report.dockerPath || 'not installed'}`);
   }
   if ('openchamberRoot' in report) {
     lines.push(`  OpenChamber root: ${report.openchamberRoot || 'not auto-detected'}`);
@@ -456,12 +629,22 @@ async function runInstall(options) {
   const nextSteps = [];
 
   if (options.check) {
-    const ready = info.nodeOk && Boolean(info.chromeBinary) && info.serviceBuilt && info.panelBuilt && info.playwrightInstalled;
+    const browserReady = info.mode === 'cdp'
+      ? info.cdpProbe?.reachable !== false
+      : Boolean(info.chromeBinary);
+    const ready = info.nodeOk && browserReady && info.serviceBuilt && info.panelBuilt && info.playwrightInstalled;
+    const checkWarnings = [];
+    if (info.mode === 'local' && info.chromeError) {
+      checkWarnings.push(info.chromeError);
+    }
+    if (info.mode === 'cdp' && info.cdpProbe?.reachable === false) {
+      checkWarnings.push(`CDP endpoint unreachable: ${info.cdpProbe.error}`);
+    }
     return {
       ok: ready,
       command: 'check',
       ...info,
-      warnings: info.chromeError ? [info.chromeError] : [],
+      warnings: checkWarnings,
       nextSteps: info.hints,
     };
   }
@@ -524,7 +707,7 @@ async function runInstall(options) {
     };
   }
 
-  if (!info.chromeBinary) {
+  if (info.mode === 'local' && !info.chromeBinary) {
     return {
       ok: false,
       command: 'install',
@@ -536,12 +719,35 @@ async function runInstall(options) {
     };
   }
 
-  if (info.platform === 'linux' && !info.xvfbPath) {
+  if (info.mode === 'local' && info.platform === 'linux' && !info.xvfbPath) {
     warnings.push('Xvfb not found; Chrome will run in headless mode unless Xvfb is installed.');
     nextSteps.push(...buildInstallHints('linux', { chrome: false, xvfb: true }));
   }
 
+  if (info.mode === 'cdp' && info.cdpProbe?.reachable === false) {
+    warnings.push(
+      `CDP endpoint (${info.cdpTarget}) is currently unreachable (${info.cdpProbe.error}); configuration will still be saved.`,
+    );
+  }
+
   fs.mkdirSync(info.configDir, { recursive: true });
+
+  let configUpdated = false;
+  if (options.cdpUrl !== null || options.viewerUrl !== null || options.clearCdp) {
+    const guestDataDir = resolveGuestDataDir(info.configDir);
+    fs.mkdirSync(guestDataDir, { recursive: true });
+    const existingCfg = fs.existsSync(info.providerConfigPath)
+      ? fs.readFileSync(info.providerConfigPath, 'utf8')
+      : '';
+    const mergedCfg = mergeProviderConfig(existingCfg, {
+      cdpUrl: options.cdpUrl,
+      viewerUrl: options.viewerUrl,
+      clearCdp: options.clearCdp,
+    });
+    fs.writeFileSync(info.providerConfigPath, mergedCfg.text, 'utf8');
+    configUpdated = true;
+  }
+
   const persistPath = path.join(info.configDir, 'extensions.json');
 
   let registered = false;
@@ -575,11 +781,18 @@ async function runInstall(options) {
     command: 'install',
     extensionPath: info.extensionPath,
     configDir: info.configDir,
+    providerConfigPath: info.providerConfigPath,
+    configUpdated,
+    mode: info.mode,
+    cdpTarget: info.cdpTarget,
+    viewerUrl: info.viewerUrl,
+    cdpProbe: info.cdpProbe,
     nodeVersion: info.nodeVersion,
     platform: info.platform,
     chromeBinary: info.chromeBinary,
     gpuBackend: info.gpuBackend,
     xvfbPath: info.xvfbPath,
+    dockerPath: info.dockerPath,
     openchamberRoot: info.openchamberRoot,
     registered,
     switchedProvider,

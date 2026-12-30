@@ -11,6 +11,7 @@ const FRAME_HISTORY_MAX = 200;
 const MULTI_CLICK_WINDOW_MS = 400;
 const MULTI_CLICK_MAX_DIST_PX = 6;
 const SCROLL_DRAG_THRESHOLD_PX = 6;
+export const TAB_SWITCH_STALE_GUARD_MS = 1_500;
 
 export class StaleInputError extends Error {
   constructor(message = 'Input targets an outdated frame.') {
@@ -67,21 +68,37 @@ export function checkFrameSeqStaleness({
   currentEpochFirstSeq,
   frameHistory,
   latestFrame = null,
+  lastTabSwitchAt = 0,
+  now = Date.now(),
+  tabSwitchGuardMs = TAB_SWITCH_STALE_GUARD_MS,
 }) {
   if (!Number.isInteger(frameSeq) || frameSeq <= 0) {
-    return latestFrame;
+    return { frameMeta: latestFrame, needsRefreshFrame: false };
   }
+
+  const inTabSwitchGuard = lastTabSwitchAt > 0 && now - lastTabSwitchAt <= tabSwitchGuardMs;
   const meta = frameHistory?.get(frameSeq);
+
   if (meta) {
-    if (meta.tabId !== activeTabId || meta.viewportGen !== viewportGen) {
-      throw new StaleInputError('Input targets a frame from a previous tab or viewport.');
+    if (meta.tabId !== activeTabId) {
+      if (inTabSwitchGuard) {
+        throw new StaleInputError('Input targets a frame from a previous tab.');
+      }
+      return { frameMeta: latestFrame || meta, needsRefreshFrame: true };
     }
-    return meta;
+    if (meta.viewportGen !== viewportGen) {
+      // Same tab after a viewport resize: map safely with latest frame/viewport and push a refresh frame
+      // instead of returning 409 (which OpenChamber's frontend silently drops and could deadlock static views).
+      return { frameMeta: latestFrame || meta, needsRefreshFrame: true };
+    }
+    return { frameMeta: meta, needsRefreshFrame: false };
   }
-  if (currentEpochFirstSeq === 0 || frameSeq < currentEpochFirstSeq) {
-    throw new StaleInputError('Input targets an outdated frame from a previous tab or viewport.');
+
+  const isBeforeCurrentEpoch = currentEpochFirstSeq === 0 || frameSeq < currentEpochFirstSeq;
+  if (inTabSwitchGuard && isBeforeCurrentEpoch) {
+    throw new StaleInputError('Input targets an outdated frame during tab switch.');
   }
-  return latestFrame;
+  return { frameMeta: latestFrame, needsRefreshFrame: isBeforeCurrentEpoch };
 }
 
 export const QUALITY_PRESETS = {
@@ -298,6 +315,7 @@ export class SurfaceManager {
     this.frameSeq = 0;
     this.viewportGen = 0;
     this.currentEpochFirstSeq = 0;
+    this.lastTabSwitchAt = 0;
     this.frameHistory = new Map();
     this.latestFrame = null;
     this.waiters = new Set();
@@ -456,6 +474,7 @@ export class SurfaceManager {
   async #handleActiveTabChanged() {
     this.viewportGen += 1;
     this.currentEpochFirstSeq = 0;
+    this.lastTabSwitchAt = Date.now();
     this.latestFrame = null;
     this.scrollDrag = null;
     this.markActivity();
@@ -717,6 +736,7 @@ export class SurfaceManager {
       currentEpochFirstSeq: this.currentEpochFirstSeq,
       frameHistory: this.frameHistory,
       latestFrame: this.latestFrame,
+      lastTabSwitchAt: this.lastTabSwitchAt,
     });
   }
 
@@ -735,7 +755,22 @@ export class SurfaceManager {
   async dispatchInput(batch, { frameSeq = null } = {}) {
     this.markActivity();
     const tab = await this.browserManager.ensureActiveTab();
-    const frameMeta = this.#resolveInputFrame(frameSeq, tab.id);
+    let resolved;
+    try {
+      resolved = this.#resolveInputFrame(frameSeq, tab.id);
+    } catch (err) {
+      if (err instanceof StaleInputError) {
+        // Always push a fresh frame before returning 409 so the client updates shownServiceSeq
+        // and cannot get stuck in a permanent 409 deadlock on a static page.
+        void this.captureImmediateFrame().catch(() => undefined);
+      }
+      throw err;
+    }
+
+    const { frameMeta, needsRefreshFrame } = resolved;
+    if (needsRefreshFrame) {
+      void this.captureImmediateFrame().catch(() => undefined);
+    }
 
     const cdp = await this.#ensureCdp(tab);
     if (this.#hasActiveViewers() && !this.screencastRunning) {
@@ -935,8 +970,15 @@ export class SurfaceManager {
 
   async resize(width, height) {
     const settled = await this.browserManager.applyHostSurfaceResize(width, height);
-    await this.handleViewportChanged();
-    return settled;
+    if (settled.changed) {
+      await this.handleViewportChanged();
+    } else if (!this.latestFrame && this.#hasActiveViewers()) {
+      await this.captureImmediateFrame().catch(() => undefined);
+    }
+    return {
+      width: settled.width,
+      height: settled.height,
+    };
   }
 
   async readClipboard() {

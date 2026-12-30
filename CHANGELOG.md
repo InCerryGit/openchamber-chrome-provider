@@ -4,9 +4,15 @@ All notable changes to `openchamber-chrome-provider` are documented in this file
 
 ## [Unreleased]
 
+### Fixed
+- **Eliminated `409 Conflict` Click Deadlock on Static Pages**: `applyHostSurfaceResize()` now compares target logical viewport dimensions before resizing and returns `{ width, height, changed }`, so no-op `ResizeObserver` callbacks no longer bump `viewportGen` or clear `latestFrame`. `checkFrameSeqStaleness()` now restricts `409` rejection to cross-tab inputs within a 1500ms tab-switch guard window, and `dispatchInput()` always triggers an asynchronous immediate frame capture before throwing `409` so the client's `shownServiceSeq` never gets stuck.
+
 ### Added
-- **Cross-Platform Idempotent Installer (`scripts/install.mjs` / `bin.openchamber-chrome-provider`)**: Supports `--check`, `--json`, `--no-switch`, `--install-deps`, `--config-dir`, `--openchamber-root`, and `uninstall`; auto-detects `@openchamber/web` to register the extension, grant the `service` capability, and safely update `settings.json` without losing existing user settings.
-- **AI Agent Installation Runbook**: Added copy-paste user prompts and step-by-step Agent installation & smoke-test instructions to both `README.md` and `README.zh-CN.md`.
+- **Pluggable External CDP Mode (`mode: 'cdp' | 'local'`)**: Connect to an external or Dockerized Chrome via `OPENCHAMBER_CHROME_CDP_URL` or persisted `${OPENCHAMBER_SERVICE_DATA_DIR}/config.json`, syncing external tabs without launching local Chrome/Xvfb and releasing sessions cleanly on shutdown without killing the external Chrome process.
+- **Toolbar "完整 Chrome ↗" Entry**: Displays a direct launch button (using `host.openUrl` with `window.open` and clipboard fallback) whenever `viewerUrl` / `OPENCHAMBER_CHROME_VIEWER_URL` is configured, plus `Local Chrome` vs `CDP Chrome (host:port)` mode status tooltip.
+- **Docker Selkies Deployment Template (`docker/docker-compose.yml`, `docker/.env.example`)**: One-command `lscr.io/linuxserver/chrome` + loopback-only `alpine/socat` CDP sidecar (`127.0.0.1:9222`), plus Nginx / Caddy / Traefik `/browser/` reverse-proxy examples.
+- **Cross-Platform Idempotent Installer (`scripts/install.mjs` / `bin.openchamber-chrome-provider`)**: Supports `--check`, `--json`, `--no-switch`, `--install-deps`, `--cdp-url`, `--viewer-url`, `--clear-cdp`, `--config-dir`, `--openchamber-root`, and `uninstall`; auto-detects `@openchamber/web` to register the extension, grant the `service` capability, probe CDP `/json/version`, and safely update `settings.json` / `config.json`.
+- **AI Agent Installation Runbook**: Added copy-paste user prompts and step-by-step Agent installation & smoke-test instructions (covering both Local and Docker Selkies modes) to `README.md` and `README.zh-CN.md`.
 
 ## [1.0.0] - 2026-12-30
 

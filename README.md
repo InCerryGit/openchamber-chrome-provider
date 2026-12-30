@@ -94,13 +94,23 @@ If you are an AI Agent executing this installation, follow these exact steps:
    Inspect the JSON output (`ok`, `chromeBinary`, `xvfbPath`, `gpuBackend`, `openchamberRoot`, `nextSteps`).
 
 3. **Handle missing system dependencies (ask user first)**:
-   - If `chromeBinary` is `null` or Linux is missing optional `xvfbPath`, **do not run `sudo` or system package managers without explicit user approval**. Show the user the exact command from `nextSteps` (e.g. `sudo apt-get install -y chromium xvfb`, `brew install --cask google-chrome`, or `winget install Google.Chrome`) and proceed once approved.
+   - **Local mode (default)**: If `chromeBinary` is `null` or Linux is missing optional `xvfbPath`, **do not run `sudo` or system package managers without explicit user approval**. Show the exact command from `nextSteps` and proceed once approved.
+   - **Docker Selkies mode (optional full 60fps WebRTC Chrome)**: If the user wants the full remote Chrome experience (`dockerPath` present), copy `docker/.env.example` to `docker/.env`, ask the user to set a strong `PASSWORD`, start the stack with `docker compose -f docker/docker-compose.yml up -d`, and pass `--cdp-url http://127.0.0.1:9222 --viewer-url https://<your-host>:3001` (or your `/browser/` reverse-proxy URL) to step 4.
 
 4. **Register extension, grant `service` capability, and activate provider** (idempotent):
    ```bash
+   # Default local mode:
    node scripts/install.mjs --json
+
+   # Or connect to external / Docker Selkies Chrome over CDP:
+   node scripts/install.mjs --json \
+     --cdp-url http://127.0.0.1:9222 \
+     --viewer-url https://your-domain.example.com/browser/
    ```
    Useful flags:
+   - `--cdp-url <url>`: Connect to an external Chrome CDP endpoint (persisted in `${configDir}/guest-data/chrome-provider/config.json`) and probe `/json/version`.
+   - `--viewer-url <url>`: Show a **完整 Chrome ↗** button in the toolbar to open the full Selkies / remote Chrome window.
+   - `--clear-cdp`: Remove `cdpUrl` and `viewerUrl` from `config.json` and switch back to local mode.
    - `--no-switch`: Register the extension without changing `browserProvider` in `settings.json`.
    - `--config-dir <dir>`: Override OpenChamber's config directory (defaults to `$OPENCHAMBER_CONFIG_DIR`, `%APPDATA%\openchamber` on Windows, or `~/.config/openchamber`).
    - `--openchamber-root <dir>`: Specify `@openchamber/web` root if auto-detection reports `registered: false`.
@@ -145,12 +155,83 @@ This unregisters `chrome-provider` and restores `browserProvider` to `"builtin"`
 
 ---
 
+## Operating Modes (Local / Docker Selkies + CDP / BYOC)
+
+| Mode | Best for | Setup |
+| --- | --- | --- |
+| **1. Local Persistent Chrome (Default)** | Zero-Docker setup, lightweight sidebar preview + Agent control | `node scripts/install.mjs` |
+| **2. Docker Selkies Chrome + CDP (Recommended for Full Desktop)** | Full 60fps WebRTC Chrome, audio, native clipboard/IME, extensions, plus sidebar preview + toolbar **完整 Chrome ↗** button | `docker/docker-compose.yml` + `--cdp-url http://127.0.0.1:9222 --viewer-url ...` |
+| **3. Bring Your Own Chrome (BYOC)** | Connecting OpenChamber to an already-running Chrome started with `--remote-debugging-port=9222` | `node scripts/install.mjs --cdp-url http://127.0.0.1:9222` |
+
+### Docker Selkies Quick Start
+
+```bash
+cd ~/.local/share/openchamber-chrome-provider/docker
+cp .env.example .env
+# Edit .env and set a strong PASSWORD!
+docker compose up -d
+cd ..
+node scripts/install.mjs \
+  --cdp-url http://127.0.0.1:9222 \
+  --viewer-url https://<your-host>:3001
+```
+
+> **Security note**: `docker/docker-compose.yml` launches `lscr.io/linuxserver/chrome` with `--user-data-dir=/config/chrome-cdp --remote-debugging-port=9223` (required on Chrome 136+) and forwards CDP through an `alpine/socat` sidecar bound strictly to **`127.0.0.1:9222`** on the host. Never expose port `9222` to `0.0.0.0`.
+>
+> In CDP mode, stopping or restarting OpenChamber releases local CDP sessions only and **never kills your external Chrome**.
+
+### Same-Domain Reverse Proxy (`/browser/`)
+
+Expose Selkies under the same HTTPS domain as OpenChamber (uncomment `127.0.0.1:3000:3000` in `docker/docker-compose.yml`) so mobile & desktop clients need no extra public port:
+
+**Nginx**
+```nginx
+location /browser/ {
+    proxy_pass http://127.0.0.1:3000/;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_read_timeout 86400;
+}
+```
+
+**Caddy**
+```caddyfile
+handle_path /browser/* {
+    reverse_proxy 127.0.0.1:3000
+}
+```
+
+**Traefik (Dynamic YAML)**
+```yaml
+http:
+  routers:
+    chrome-browser:
+      rule: "Host(`openchamber.example.com`) && PathPrefix(`/browser`)"
+      middlewares: ["chrome-strip"]
+      service: chrome-browser
+  middlewares:
+    chrome-strip:
+      stripPrefix:
+        prefixes: ["/browser"]
+  services:
+    chrome-browser:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:3000"
+```
+
+---
+
 ## Configuration (Environment Variables)
 
-All settings are optional and have sensible cross-platform defaults:
+All settings are optional and have sensible cross-platform defaults. Environment variables override persisted `${OPENCHAMBER_SERVICE_DATA_DIR}/config.json`:
 
 | Variable | Default | Description |
 | --- | --- | --- |
+| `OPENCHAMBER_CHROME_CDP_URL` | *(from `config.json` or none)* | External Chrome CDP URL (`http://`, `https://`, `ws://`, `wss://`). Setting this switches to `cdp` mode. |
+| `OPENCHAMBER_CHROME_VIEWER_URL` | *(from `config.json` or none)* | Optional full Chrome viewer URL (`http://` / `https://`) shown as **完整 Chrome ↗** in the toolbar. |
 | `OPENCHAMBER_CHROME_BIN` | Auto-detected | Explicit path to Chrome/Chromium binary (also supports legacy `CHROME_PATH`). |
 | `OPENCHAMBER_CHROME_HEADLESS` | `auto` | `auto` (use private `Xvfb` or `DISPLAY` on Linux, else headless), `true` (always headless), or `false` (require headed display). |
 | `OPENCHAMBER_CHROME_GPU` | `auto` | `auto` (detect WSL2 D3D12 or Linux EGL, fallback to software), `on`, or `off`. |
@@ -161,7 +242,8 @@ All settings are optional and have sensible cross-platform defaults:
 | `TZ` | Host timezone (fallback `UTC`) | Browser timezone ID. |
 
 Persistent data is stored under `${OPENCHAMBER_SERVICE_DATA_DIR}` (provided by OpenChamber):
-- `chrome-profile/` — Chrome user data directory (cookies, localStorage, sessions)
+- `config.json` — Optional persisted `{ "cdpUrl", "viewerUrl" }` written by `scripts/install.mjs`
+- `chrome-profile/` — Chrome user data directory in local mode (cookies, localStorage, sessions)
 - `downloads/` — Downloaded files (sanitized filenames, pruned after 30 items or 24h)
 - `uploads/` — Temporary staging for web `filechooser` uploads (cleaned on cancel/shutdown)
 

@@ -140,7 +140,11 @@ const server = http.createServer(async (req, res) => {
 
   try {
     if (method === 'GET' && pathname === '/health') {
-      sendJson(res, 200, { ok: true });
+      sendJson(res, 200, {
+        ok: true,
+        mode: browserManager.mode,
+        connected: Boolean(browserManager.context),
+      });
       return;
     }
 
@@ -257,6 +261,10 @@ const server = http.createServer(async (req, res) => {
     if (method === 'GET' && pathname === '/ui/stats') {
       sendJson(res, 200, {
         ...surfaceManager.getStats(),
+        mode: browserManager.mode,
+        connected: Boolean(browserManager.context),
+        cdpTarget: browserManager.config.cdpTarget,
+        viewerUrl: browserManager.config.viewerUrl,
         viewportMode: browserManager.viewportMode,
         clientDpr: browserManager.clientDpr,
         gpuRequested: browserManager.gpuRequested,

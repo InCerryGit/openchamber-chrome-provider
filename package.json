@@ -34,6 +34,7 @@
     "service/main.js",
     "src/",
     "scripts/",
+    "docker/",
     "icon.svg",
     "README.md",
     "README.zh-CN.md",

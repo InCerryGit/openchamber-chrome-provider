@@ -92,13 +92,23 @@
    检查返回的 JSON 字段（`ok`、`chromeBinary`、`xvfbPath`、`gpuBackend`、`openchamberRoot`、`nextSteps`）。
 
 3. **处理缺失的系统依赖（先征求用户同意）**：
-   - 若 `chromeBinary` 为 `null`，或 Linux 环境缺少可选的 `xvfbPath`，**不要在未获用户明确批准前执行 `sudo` 或系统包管理器命令**。请向用户展示 `nextSteps` 中的精确命令（如 `sudo apt-get install -y chromium xvfb`、`brew install --cask google-chrome`、`winget install Google.Chrome`），获得同意后再安装。
+   - **本机直启模式（默认）**：若 `chromeBinary` 为 `null` 或 Linux 缺少可选 `xvfbPath`，**不要在未获用户明确批准前执行 `sudo` 或系统包管理器命令**。向用户展示 `nextSteps` 中的精确命令，获得同意后再安装。
+   - **Docker Selkies 满血模式（可选，60fps WebRTC + 音频 + 完整 Chrome）**：若用户希望启用 Docker Selkies 且检测到 `dockerPath`，复制 `docker/.env.example` 为 `docker/.env`，请用户设置强密码 `PASSWORD`，启动 `docker compose -f docker/docker-compose.yml up -d`，随后在第 4 步传入 `--cdp-url http://127.0.0.1:9222 --viewer-url https://<你的域名或地址>:3001`（或反代后的 `/browser/` 地址）。
 
 4. **一键注册扩展、授权 `service` 权限并切换 Provider**（支持重复执行，幂等安全）：
    ```bash
+   # 默认本机直启模式：
    node scripts/install.mjs --json
+
+   # 或接入外部 / Docker Selkies Chrome (CDP 模式)：
+   node scripts/install.mjs --json \
+     --cdp-url http://127.0.0.1:9222 \
+     --viewer-url https://your-domain.example.com/browser/
    ```
    常用参数：
+   - `--cdp-url <url>`：接入外部 Chrome CDP 地址（持久化写入 `${configDir}/guest-data/chrome-provider/config.json`）并自动探测 `/json/version`。
+   - `--viewer-url <url>`：配置后顶栏自动显示 **完整 Chrome ↗** 入口，一键打开 Selkies 完整浏览器窗口。
+   - `--clear-cdp`：清除 `config.json` 中的 `cdpUrl`/`viewerUrl`，切回本机直启模式。
    - `--no-switch`：仅注册扩展，不修改 `settings.json` 中的 `browserProvider`。
    - `--config-dir <dir>`：自定义 OpenChamber 配置目录（默认读取 `$OPENCHAMBER_CONFIG_DIR`，Windows 为 `%APPDATA%\openchamber`，其余为 `~/.config/openchamber`）。
    - `--openchamber-root <dir>`：若自动探测未找到 `@openchamber/web`（返回 `registered: false`），可手动指定路径。
@@ -143,12 +153,83 @@ node scripts/install.mjs uninstall
 
 ---
 
+## 三种运行模式（本机直启 / Docker Selkies + CDP / BYOC）
+
+| 模式 | 适用场景 | 启用方式 |
+| --- | --- | --- |
+| **1. 本机直启模式（默认）** | 零 Docker 依赖，侧边栏轻量预览 + Agent 自动化 | `node scripts/install.mjs` |
+| **2. Docker Selkies + CDP（推荐满血体验）** | 60fps WebRTC、音频、原生中文输入法/剪贴板与完整 Chrome UI，同时保留侧边栏预览与顶栏「**完整 Chrome ↗**」一键直达 | `docker/docker-compose.yml` + `--cdp-url http://127.0.0.1:9222 --viewer-url ...` |
+| **3. 自带浏览器（BYOC）** | 复用宿主机已通过 `--remote-debugging-port=9222` 启动的 Chrome | `node scripts/install.mjs --cdp-url http://127.0.0.1:9222` |
+
+### Docker Selkies 一键部署
+
+```bash
+cd ~/.local/share/openchamber-chrome-provider/docker
+cp .env.example .env
+# 编辑 .env，务必修改 PASSWORD 为强密码！
+docker compose up -d
+cd ..
+node scripts/install.mjs \
+  --cdp-url http://127.0.0.1:9222 \
+  --viewer-url https://<你的服务器地址>:3001
+```
+
+> **安全与架构说明**：`docker/docker-compose.yml` 使用 `lscr.io/linuxserver/chrome` 并传入 `--user-data-dir=/config/chrome-cdp --remote-debugging-port=9223`（Chrome 136+ 必需），通过同网络命名空间的轻量 `alpine/socat` sidecar 转发 CDP，宿主机端口**严格仅绑定 `127.0.0.1:9222`**，绝不暴露到公网 `0.0.0.0`。
+>
+> 在 CDP 模式下，停止或重启 OpenChamber 仅释放本地 CDP 会话，**不会关闭或杀掉你的外部 Chrome**。
+
+### 同域名 `/browser/` 反向代理示例（免开新公网端口）
+
+取消注释 `docker/docker-compose.yml` 中的 `127.0.0.1:3000:3000`，通过反代与 OpenChamber 复用同一域名和 HTTPS：
+
+**Nginx**
+```nginx
+location /browser/ {
+    proxy_pass http://127.0.0.1:3000/;
+    proxy_http_version 1.1;
+    proxy_set_header Upgrade $http_upgrade;
+    proxy_set_header Connection "upgrade";
+    proxy_set_header Host $host;
+    proxy_read_timeout 86400;
+}
+```
+
+**Caddy**
+```caddyfile
+handle_path /browser/* {
+    reverse_proxy 127.0.0.1:3000
+}
+```
+
+**Traefik（动态配置 YAML）**
+```yaml
+http:
+  routers:
+    chrome-browser:
+      rule: "Host(`openchamber.example.com`) && PathPrefix(`/browser`)"
+      middlewares: ["chrome-strip"]
+      service: chrome-browser
+  middlewares:
+    chrome-strip:
+      stripPrefix:
+        prefixes: ["/browser"]
+  services:
+    chrome-browser:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:3000"
+```
+
+---
+
 ## 环境变量配置
 
-所有配置均为可选，未设置时自动按当前平台选择最佳默认值：
+所有配置均为可选，环境变量优先级高于 `${OPENCHAMBER_SERVICE_DATA_DIR}/config.json`：
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
+| `OPENCHAMBER_CHROME_CDP_URL` | *(读取 `config.json` 或无)* | 外部 Chrome CDP 地址（支持 `http://`、`https://`、`ws://`、`wss://`）；配置后自动进入 `cdp` 模式。 |
+| `OPENCHAMBER_CHROME_VIEWER_URL` | *(读取 `config.json` 或无)* | 可选的完整 Chrome 查看地址（`http://` / `https://`），配置后顶栏显示「完整 Chrome ↗」。 |
 | `OPENCHAMBER_CHROME_BIN` | 自动探测 | 指定 Chrome/Chromium 可执行文件路径（兼容旧版 `CHROME_PATH`）。 |
 | `OPENCHAMBER_CHROME_HEADLESS` | `auto` | `auto`（Linux 优先私有 `Xvfb` 或现有 `DISPLAY`，无则无头）、`true`（强制无头）、`false`（强制有头）。 |
 | `OPENCHAMBER_CHROME_GPU` | `auto` | `auto`（自动探测 WSL2 D3D12 或 Linux EGL，不可用时自动软件渲染）、`on`、`off`。 |
@@ -159,7 +240,8 @@ node scripts/install.mjs uninstall
 | `TZ` | 宿主机时区（回退 `UTC`） | 浏览器时区。 |
 
 持久化数据目录位于 OpenChamber 传入的 `${OPENCHAMBER_SERVICE_DATA_DIR}`：
-- `chrome-profile/`：Chrome 用户数据目录（Cookie、localStorage、登录态）
+- `config.json`：由 `scripts/install.mjs` 写入的 `{ "cdpUrl", "viewerUrl" }` 配置（可选）
+- `chrome-profile/`：本机模式下的 Chrome 用户数据目录（Cookie、localStorage、登录态）
 - `downloads/`：网页下载的文件（安全过滤路径穿越，最多保留 30 条 / 24 小时自动清理）
 - `uploads/`：网页上传文件的临时暂存目录（取消或退出时自动清理）
 

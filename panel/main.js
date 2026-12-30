@@ -2821,6 +2821,7 @@ ${GUEST_UI_LOOK_CSS}`;
   var qualityBtn = document.getElementById("btn-quality");
   var downloadsBtn = document.getElementById("btn-downloads");
   var downloadsBadge = document.getElementById("downloads-badge");
+  var fullChromeBtn = document.getElementById("btn-full-chrome");
   var moreBtn = document.getElementById("btn-more");
   var moreOverlay = document.getElementById("more-overlay");
   var moreForwardBtn = document.getElementById("btn-more-forward");
@@ -2828,6 +2829,7 @@ ${GUEST_UI_LOOK_CSS}`;
   var moreViewportSelect = document.getElementById("more-viewport-select");
   var moreQualityBtn = document.getElementById("btn-more-quality");
   var moreDownloadsBtn = document.getElementById("btn-more-downloads");
+  var moreFullChromeBtn = document.getElementById("btn-more-full-chrome");
   var moreCloseOthersBtn = document.getElementById("btn-more-close-others");
   var moreCloseBtn = document.getElementById("btn-more-close");
   var moreTabSelect = document.getElementById("more-tab-select");
@@ -3224,6 +3226,15 @@ ${tab.url}` : label;
     }
     const tabs = Array.isArray(state.tabs) ? state.tabs : [];
     moreCloseOthersBtn.disabled = busy || tabs.length <= 1;
+    const modeLabel = state.mode === "cdp" ? `CDP Chrome (${state.cdpTarget || "external"})` : "Local Chrome";
+    moreBtn.title = `\u66F4\u591A\u64CD\u4F5C\u4E0E\u6807\u7B7E\u5217\u8868 \xB7 ${modeLabel}`;
+    const viewerUrl = typeof state.viewerUrl === "string" && state.viewerUrl ? state.viewerUrl : "";
+    fullChromeBtn.style.display = viewerUrl ? "" : "none";
+    moreFullChromeBtn.style.display = viewerUrl ? "" : "none";
+    if (viewerUrl) {
+      fullChromeBtn.title = `\u5728\u65B0\u7A97\u53E3\u6253\u5F00\u5B8C\u6574 Chrome (${viewerUrl}) \xB7 ${modeLabel}`;
+      moreFullChromeBtn.title = `\u5728\u65B0\u7A97\u53E3\u6253\u5F00\u5B8C\u6574 Chrome (${viewerUrl})`;
+    }
     renderTabs(tabs, state.activeTabId);
     renderMoreTabs(tabs, state.activeTabId);
     renderDownloadsState(state.downloads);
@@ -3460,6 +3471,32 @@ ${tab.url}` : label;
       imeEnterBtn.disabled = false;
     }
   }
+  async function openFullChromeViewer() {
+    const url = typeof currentState?.viewerUrl === "string" ? currentState.viewerUrl.trim() : "";
+    if (!url) {
+      return;
+    }
+    closeMoreOverlay();
+    try {
+      if (typeof host.openUrl === "function") {
+        await host.openUrl(url);
+        return;
+      }
+    } catch {
+    }
+    try {
+      const popup = window.open(url, "_blank", "noopener,noreferrer");
+      if (popup) {
+        return;
+      }
+    } catch {
+    }
+    const copied = await writeTextToClipboard(url);
+    void host.toast({
+      kind: copied ? "info" : "error",
+      message: copied ? `\u5DF2\u590D\u5236\u5B8C\u6574 Chrome \u5730\u5740\uFF1A${url}` : `\u8BF7\u624B\u52A8\u6253\u5F00\uFF1A${url}`
+    }).catch(() => void 0);
+  }
   async function resolveCurrentDialog(accept) {
     if (!activeDialogId) return;
     const dialogId = activeDialogId;
@@ -3541,6 +3578,12 @@ ${tab.url}` : label;
   qualityBtn.addEventListener("click", () => {
     const next = currentState?.quality === "hd" ? "smooth" : "hd";
     void runAction(() => callService("POST", "/ui/quality", { quality: next }));
+  });
+  fullChromeBtn.addEventListener("click", () => {
+    void openFullChromeViewer();
+  });
+  moreFullChromeBtn.addEventListener("click", () => {
+    void openFullChromeViewer();
   });
   downloadsBtn.addEventListener("click", () => {
     closeTransientOverlays();

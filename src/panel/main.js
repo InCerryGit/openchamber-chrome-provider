@@ -25,6 +25,7 @@ const viewportSelect = document.getElementById('viewport-select');
 const qualityBtn = document.getElementById('btn-quality');
 const downloadsBtn = document.getElementById('btn-downloads');
 const downloadsBadge = document.getElementById('downloads-badge');
+const fullChromeBtn = document.getElementById('btn-full-chrome');
 const moreBtn = document.getElementById('btn-more');
 
 const moreOverlay = document.getElementById('more-overlay');
@@ -33,6 +34,7 @@ const moreCopyBtn = document.getElementById('btn-more-copy');
 const moreViewportSelect = document.getElementById('more-viewport-select');
 const moreQualityBtn = document.getElementById('btn-more-quality');
 const moreDownloadsBtn = document.getElementById('btn-more-downloads');
+const moreFullChromeBtn = document.getElementById('btn-more-full-chrome');
 const moreCloseOthersBtn = document.getElementById('btn-more-close-others');
 const moreCloseBtn = document.getElementById('btn-more-close');
 const moreTabSelect = document.getElementById('more-tab-select');
@@ -489,6 +491,20 @@ function renderState(state) {
 
   const tabs = Array.isArray(state.tabs) ? state.tabs : [];
   moreCloseOthersBtn.disabled = busy || tabs.length <= 1;
+
+  const modeLabel = state.mode === 'cdp'
+    ? `CDP Chrome (${state.cdpTarget || 'external'})`
+    : 'Local Chrome';
+  moreBtn.title = `更多操作与标签列表 · ${modeLabel}`;
+
+  const viewerUrl = typeof state.viewerUrl === 'string' && state.viewerUrl ? state.viewerUrl : '';
+  fullChromeBtn.style.display = viewerUrl ? '' : 'none';
+  moreFullChromeBtn.style.display = viewerUrl ? '' : 'none';
+  if (viewerUrl) {
+    fullChromeBtn.title = `在新窗口打开完整 Chrome (${viewerUrl}) · ${modeLabel}`;
+    moreFullChromeBtn.title = `在新窗口打开完整 Chrome (${viewerUrl})`;
+  }
+
   renderTabs(tabs, state.activeTabId);
   renderMoreTabs(tabs, state.activeTabId);
   renderDownloadsState(state.downloads);
@@ -749,6 +765,35 @@ async function sendImeText(submit) {
   }
 }
 
+async function openFullChromeViewer() {
+  const url = typeof currentState?.viewerUrl === 'string' ? currentState.viewerUrl.trim() : '';
+  if (!url) {
+    return;
+  }
+  closeMoreOverlay();
+  try {
+    if (typeof host.openUrl === 'function') {
+      await host.openUrl(url);
+      return;
+    }
+  } catch {
+    // Fall through to window.open / clipboard fallback.
+  }
+  try {
+    const popup = window.open(url, '_blank', 'noopener,noreferrer');
+    if (popup) {
+      return;
+    }
+  } catch {
+    // Blocked by iframe sandbox; fall through to clipboard fallback.
+  }
+  const copied = await writeTextToClipboard(url);
+  void host.toast({
+    kind: copied ? 'info' : 'error',
+    message: copied ? `已复制完整 Chrome 地址：${url}` : `请手动打开：${url}`,
+  }).catch(() => undefined);
+}
+
 async function resolveCurrentDialog(accept) {
   if (!activeDialogId) return;
   const dialogId = activeDialogId;
@@ -850,6 +895,14 @@ viewportSelect.addEventListener('change', () => {
 qualityBtn.addEventListener('click', () => {
   const next = currentState?.quality === 'hd' ? 'smooth' : 'hd';
   void runAction(() => callService('POST', '/ui/quality', { quality: next }));
+});
+
+fullChromeBtn.addEventListener('click', () => {
+  void openFullChromeViewer();
+});
+
+moreFullChromeBtn.addEventListener('click', () => {
+  void openFullChromeViewer();
 });
 
 downloadsBtn.addEventListener('click', () => {

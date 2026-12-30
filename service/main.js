@@ -300,6 +300,7 @@ import { chromium } from "playwright-core";
 
 // src/service/config.js
 import fs from "node:fs/promises";
+import fsSync from "node:fs";
 import os from "node:os";
 import path from "node:path";
 var DEFAULT_MAX_TABS = 20;
@@ -413,7 +414,79 @@ function sanitizeDownloadFilename(rawName) {
   const stem = cleaned.slice(0, 120 - ext.length);
   return `${stem}${ext}`;
 }
-function readChromeConfig(env = process.env) {
+function normalizeCdpUrl(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) {
+    return "";
+  }
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:" && parsed.protocol !== "ws:" && parsed.protocol !== "wss:") {
+    throw new Error(`Unsupported CDP URL protocol "${parsed.protocol}". Expected http, https, ws, or wss.`);
+  }
+  return parsed.toString().replace(/\/+$/, "");
+}
+function normalizeViewerUrl(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) {
+    return "";
+  }
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error(`Unsupported viewer URL protocol "${parsed.protocol}". Expected http or https.`);
+  }
+  return parsed.toString();
+}
+function extractCdpTarget(raw) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.host || null;
+  } catch {
+    return null;
+  }
+}
+function readPersistedConfigSync(dataDir) {
+  if (!dataDir) {
+    return {};
+  }
+  const configPath = path.join(dataDir, "config.json");
+  try {
+    const raw = fsSync.readFileSync(configPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return {};
+    }
+    return parsed;
+  } catch {
+    return {};
+  }
+}
+function readChromeConfig(env = process.env, { dataDir } = {}) {
+  const resolvedDataDir = String(dataDir || "").trim() || env.OPENCHAMBER_SERVICE_DATA_DIR?.trim() || path.dirname(FALLBACK_PROFILE_DIR);
+  const persisted = readPersistedConfigSync(resolvedDataDir);
+  const rawCdpUrl = env.OPENCHAMBER_CHROME_CDP_URL !== void 0 && String(env.OPENCHAMBER_CHROME_CDP_URL).trim() !== "" ? env.OPENCHAMBER_CHROME_CDP_URL : persisted.cdpUrl;
+  let cdpUrl = "";
+  if (rawCdpUrl) {
+    try {
+      cdpUrl = normalizeCdpUrl(rawCdpUrl);
+    } catch {
+      cdpUrl = "";
+    }
+  }
+  const rawViewerUrl = env.OPENCHAMBER_CHROME_VIEWER_URL !== void 0 && String(env.OPENCHAMBER_CHROME_VIEWER_URL).trim() !== "" ? env.OPENCHAMBER_CHROME_VIEWER_URL : persisted.viewerUrl;
+  let viewerUrl = "";
+  if (rawViewerUrl) {
+    try {
+      viewerUrl = normalizeViewerUrl(rawViewerUrl);
+    } catch {
+      viewerUrl = "";
+    }
+  }
+  const mode = cdpUrl ? "cdp" : "local";
+  const cdpTarget = cdpUrl ? extractCdpTarget(cdpUrl) : null;
   const binOverride = env.OPENCHAMBER_CHROME_BIN?.trim() || env.CHROME_PATH?.trim() || "";
   const headlessMode = parseHeadlessMode(env.OPENCHAMBER_CHROME_HEADLESS);
   const gpuRaw = env.OPENCHAMBER_CHROME_GPU !== void 0 ? env.OPENCHAMBER_CHROME_GPU : env.CHROME_DISABLE_GPU === "1" ? "off" : "auto";
@@ -433,6 +506,10 @@ function readChromeConfig(env = process.env) {
   const timezone = env.TZ?.trim() || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   const disableXvfb = env.CHROME_DISABLE_XVFB === "1";
   return {
+    mode,
+    cdpUrl,
+    cdpTarget,
+    viewerUrl: viewerUrl || null,
     binOverride,
     headlessMode,
     gpuMode,
@@ -558,7 +635,11 @@ async function findFreeDisplayNumber() {
 var BrowserManager = class {
   constructor(env = process.env) {
     this.config = readChromeConfig(env);
+    this.mode = this.config.mode;
     this.context = null;
+    this.cdpBrowser = null;
+    this.cdpContextPageHandler = null;
+    this.cdpContextCloseHandler = null;
     this.launchPromise = null;
     this.closing = false;
     this.xvfbProc = null;
@@ -752,12 +833,76 @@ var BrowserManager = class {
     }
     this.#clearAllDialogs();
     this.#clearAllFileChoosers();
+    if (this.cdpContextPageHandler && closedContext?.off) {
+      closedContext.off("page", this.cdpContextPageHandler);
+    }
+    if (this.cdpContextCloseHandler && closedContext?.off) {
+      closedContext.off("close", this.cdpContextCloseHandler);
+    }
+    this.cdpContextPageHandler = null;
+    this.cdpContextCloseHandler = null;
+    this.cdpBrowser = null;
     this.context = null;
     this.tabs.clear();
     this.cdpSessions.clear();
     this.activeTabId = null;
     this.notifyContextReset();
     this.notifyActiveTabChanged();
+  }
+  #isInternalBrowserPage(page) {
+    try {
+      const url = page.url() || "";
+      return url.startsWith("chrome-extension://") || url.startsWith("devtools://");
+    } catch {
+      return false;
+    }
+  }
+  async #connectOverCdp() {
+    const browser = await chromium.connectOverCDP(this.config.cdpUrl);
+    this.cdpBrowser = browser;
+    this.activeDisplay = "cdp";
+    this.gpuRequested = false;
+    this.gpuBackend = "external-cdp";
+    this.gpuFallback = false;
+    const existingContexts = browser.contexts();
+    const context = existingContexts.length > 0 ? existingContexts[0] : await browser.newContext({ acceptDownloads: true });
+    this.context = context;
+    const onClose = () => {
+      this.#resetContextState(context);
+    };
+    const onPage = (page) => {
+      if (this.pageToId.has(page) || this.#isInternalBrowserPage(page)) {
+        return;
+      }
+      const isBackground = this.pendingBackgroundCount > 0;
+      const record = this.#registerPage(page, {
+        createdByAgent: isBackground,
+        ownerSessionId: null
+      });
+      if (!isBackground || !this.activeTabId) {
+        this.setActiveTab(record.id);
+      }
+    };
+    this.cdpContextCloseHandler = onClose;
+    this.cdpContextPageHandler = onPage;
+    context.on("close", onClose);
+    context.on("page", onPage);
+    browser.on("disconnected", onClose);
+    const existingPages = context.pages().filter((page) => !page.isClosed() && !this.#isInternalBrowserPage(page));
+    if (existingPages.length > 0) {
+      for (const page of existingPages) {
+        this.#registerPage(page, { createdByAgent: false, ownerSessionId: null });
+      }
+      const firstId = this.tabs.keys().next().value;
+      if (firstId) {
+        this.setActiveTab(firstId);
+      }
+    } else {
+      const page = await context.newPage();
+      const record = this.#registerPage(page, { createdByAgent: false, ownerSessionId: null });
+      this.setActiveTab(record.id);
+    }
+    return context;
   }
   async ensureContext() {
     if (this.closing) {
@@ -844,6 +989,9 @@ var BrowserManager = class {
     return chromium.launchPersistentContext(userDataDir, launchOptions);
   }
   async #launch() {
+    if (this.mode === "cdp") {
+      return this.#connectOverCdp();
+    }
     const userDataDir = this.resolveProfileDir();
     const executablePath = await this.resolveChromePath();
     await fs2.mkdir(userDataDir, { recursive: true });
@@ -1413,6 +1561,9 @@ var BrowserManager = class {
     if (!record || record.page.isClosed()) {
       return false;
     }
+    if (this.mode === "cdp" && this.viewportMode === "auto") {
+      return false;
+    }
     const target = this.resolveTargetViewportSize();
     const current = record.page.viewportSize();
     if (current && current.width === target.width && current.height === target.height) {
@@ -1479,13 +1630,15 @@ var BrowserManager = class {
     record.createdByAgent = Boolean(createdByAgent);
     record.ownerSessionId = ownerSessionId ?? null;
     record.openedAt = Date.now();
-    const targetSize = this.resolveTargetViewportSize();
-    await page.setViewportSize(targetSize).catch(() => void 0);
-    record.viewport = {
-      mode: this.#inferViewportMode(targetSize.width, targetSize.height),
-      width: targetSize.width,
-      height: targetSize.height
-    };
+    if (!(this.mode === "cdp" && this.viewportMode === "auto")) {
+      const targetSize = this.resolveTargetViewportSize();
+      await page.setViewportSize(targetSize).catch(() => void 0);
+      record.viewport = {
+        mode: this.#inferViewportMode(targetSize.width, targetSize.height),
+        width: targetSize.width,
+        height: targetSize.height
+      };
+    }
     if (!background || !this.activeTabId || !this.tabs.has(this.activeTabId)) {
       this.setActiveTab(record.id);
     } else if (createdByAgent) {
@@ -1580,19 +1733,24 @@ var BrowserManager = class {
     this.hostSurfaceSize = dims;
     this.surfaceSize = dims;
     const tab = await this.ensureActiveTab();
-    if (this.viewportMode === "auto") {
+    const current = tab.page.viewportSize() ?? tab.viewport;
+    if (this.viewportMode === "auto" && this.mode !== "cdp") {
+      if (current && current.width === dims.width && current.height === dims.height) {
+        return { width: dims.width, height: dims.height, changed: false };
+      }
       await tab.page.setViewportSize(dims);
       tab.viewport = {
         mode: this.#inferViewportMode(dims.width, dims.height),
         width: dims.width,
         height: dims.height
       };
-      return dims;
+      return { width: dims.width, height: dims.height, changed: true };
     }
     const activeDims = tab.page.viewportSize() ?? this.resolveTargetViewportSize();
     return {
       width: activeDims.width,
-      height: activeDims.height
+      height: activeDims.height,
+      changed: false
     };
   }
   async applyPanelViewportHint(hintWidth, hintHeight, dpr) {
@@ -1627,7 +1785,7 @@ var BrowserManager = class {
         }
       }
     }
-    if (!changed || this.viewportMode !== "auto") {
+    if (!changed || this.viewportMode !== "auto" || this.mode === "cdp") {
       return false;
     }
     if (!this.context) {
@@ -1795,6 +1953,10 @@ var BrowserManager = class {
     }
     const size = active.page.viewportSize() ?? this.resolveTargetViewportSize();
     return {
+      mode: this.mode,
+      connected: Boolean(this.context),
+      viewerUrl: this.config.viewerUrl || null,
+      cdpTarget: this.config.cdpTarget || null,
       tabs,
       activeTabId: active.id,
       maxTabs: this.config.maxTabs,
@@ -1826,14 +1988,25 @@ var BrowserManager = class {
       await this.detachCdpSession(tabId);
     }
     const context = this.context;
+    if (this.cdpContextPageHandler && context?.off) {
+      context.off("page", this.cdpContextPageHandler);
+    }
+    if (this.cdpContextCloseHandler && context?.off) {
+      context.off("close", this.cdpContextCloseHandler);
+    }
+    this.cdpContextPageHandler = null;
+    this.cdpContextCloseHandler = null;
+    this.cdpBrowser = null;
     this.context = null;
     this.tabs.clear();
     this.activeTabId = null;
-    if (context) {
+    if (context && this.mode !== "cdp") {
       await context.close().catch(() => void 0);
     }
     await this.#cleanupStagedUploads();
-    this.#stopXvfb();
+    if (this.mode !== "cdp") {
+      this.#stopXvfb();
+    }
   }
 };
 
@@ -2704,6 +2877,7 @@ var FRAME_HISTORY_MAX = 200;
 var MULTI_CLICK_WINDOW_MS = 400;
 var MULTI_CLICK_MAX_DIST_PX = 6;
 var SCROLL_DRAG_THRESHOLD_PX = 6;
+var TAB_SWITCH_STALE_GUARD_MS = 1500;
 var StaleInputError = class extends Error {
   constructor(message = "Input targets an outdated frame.") {
     super(message);
@@ -2729,22 +2903,33 @@ function checkFrameSeqStaleness({
   viewportGen,
   currentEpochFirstSeq,
   frameHistory,
-  latestFrame = null
+  latestFrame = null,
+  lastTabSwitchAt = 0,
+  now = Date.now(),
+  tabSwitchGuardMs = TAB_SWITCH_STALE_GUARD_MS
 }) {
   if (!Number.isInteger(frameSeq) || frameSeq <= 0) {
-    return latestFrame;
+    return { frameMeta: latestFrame, needsRefreshFrame: false };
   }
+  const inTabSwitchGuard = lastTabSwitchAt > 0 && now - lastTabSwitchAt <= tabSwitchGuardMs;
   const meta = frameHistory?.get(frameSeq);
   if (meta) {
-    if (meta.tabId !== activeTabId || meta.viewportGen !== viewportGen) {
-      throw new StaleInputError("Input targets a frame from a previous tab or viewport.");
+    if (meta.tabId !== activeTabId) {
+      if (inTabSwitchGuard) {
+        throw new StaleInputError("Input targets a frame from a previous tab.");
+      }
+      return { frameMeta: latestFrame || meta, needsRefreshFrame: true };
     }
-    return meta;
+    if (meta.viewportGen !== viewportGen) {
+      return { frameMeta: latestFrame || meta, needsRefreshFrame: true };
+    }
+    return { frameMeta: meta, needsRefreshFrame: false };
   }
-  if (currentEpochFirstSeq === 0 || frameSeq < currentEpochFirstSeq) {
-    throw new StaleInputError("Input targets an outdated frame from a previous tab or viewport.");
+  const isBeforeCurrentEpoch = currentEpochFirstSeq === 0 || frameSeq < currentEpochFirstSeq;
+  if (inTabSwitchGuard && isBeforeCurrentEpoch) {
+    throw new StaleInputError("Input targets an outdated frame during tab switch.");
   }
-  return latestFrame;
+  return { frameMeta: latestFrame, needsRefreshFrame: isBeforeCurrentEpoch };
 }
 var QUALITY_PRESETS = {
   smooth: { jpegQuality: 68, everyNthFrame: 1 },
@@ -2923,6 +3108,7 @@ var SurfaceManager = class {
     this.frameSeq = 0;
     this.viewportGen = 0;
     this.currentEpochFirstSeq = 0;
+    this.lastTabSwitchAt = 0;
     this.frameHistory = /* @__PURE__ */ new Map();
     this.latestFrame = null;
     this.waiters = /* @__PURE__ */ new Set();
@@ -3063,6 +3249,7 @@ var SurfaceManager = class {
   async #handleActiveTabChanged() {
     this.viewportGen += 1;
     this.currentEpochFirstSeq = 0;
+    this.lastTabSwitchAt = Date.now();
     this.latestFrame = null;
     this.scrollDrag = null;
     this.markActivity();
@@ -3294,7 +3481,8 @@ var SurfaceManager = class {
       viewportGen: this.viewportGen,
       currentEpochFirstSeq: this.currentEpochFirstSeq,
       frameHistory: this.frameHistory,
-      latestFrame: this.latestFrame
+      latestFrame: this.latestFrame,
+      lastTabSwitchAt: this.lastTabSwitchAt
     });
   }
   #nextClickCount(x, y, button) {
@@ -3308,7 +3496,19 @@ var SurfaceManager = class {
   async dispatchInput(batch, { frameSeq = null } = {}) {
     this.markActivity();
     const tab = await this.browserManager.ensureActiveTab();
-    const frameMeta = this.#resolveInputFrame(frameSeq, tab.id);
+    let resolved;
+    try {
+      resolved = this.#resolveInputFrame(frameSeq, tab.id);
+    } catch (err) {
+      if (err instanceof StaleInputError) {
+        void this.captureImmediateFrame().catch(() => void 0);
+      }
+      throw err;
+    }
+    const { frameMeta, needsRefreshFrame } = resolved;
+    if (needsRefreshFrame) {
+      void this.captureImmediateFrame().catch(() => void 0);
+    }
     const cdp = await this.#ensureCdp(tab);
     if (this.#hasActiveViewers() && !this.screencastRunning) {
       void this.#startScreencast(tab).catch(() => void 0);
@@ -3493,8 +3693,15 @@ var SurfaceManager = class {
   }
   async resize(width, height) {
     const settled = await this.browserManager.applyHostSurfaceResize(width, height);
-    await this.handleViewportChanged();
-    return settled;
+    if (settled.changed) {
+      await this.handleViewportChanged();
+    } else if (!this.latestFrame && this.#hasActiveViewers()) {
+      await this.captureImmediateFrame().catch(() => void 0);
+    }
+    return {
+      width: settled.width,
+      height: settled.height
+    };
   }
   async readClipboard() {
     try {
@@ -3660,7 +3867,11 @@ var server = http.createServer(async (req, res) => {
   const method = (req.method || "GET").toUpperCase();
   try {
     if (method === "GET" && pathname === "/health") {
-      sendJson(res, 200, { ok: true });
+      sendJson(res, 200, {
+        ok: true,
+        mode: browserManager.mode,
+        connected: Boolean(browserManager.context)
+      });
       return;
     }
     if (method === "POST" && pathname === BROWSER_PROVIDER_PATH) {
@@ -3767,6 +3978,10 @@ var server = http.createServer(async (req, res) => {
     if (method === "GET" && pathname === "/ui/stats") {
       sendJson(res, 200, {
         ...surfaceManager.getStats(),
+        mode: browserManager.mode,
+        connected: Boolean(browserManager.context),
+        cdpTarget: browserManager.config.cdpTarget,
+        viewerUrl: browserManager.config.viewerUrl,
         viewportMode: browserManager.viewportMode,
         clientDpr: browserManager.clientDpr,
         gpuRequested: browserManager.gpuRequested,

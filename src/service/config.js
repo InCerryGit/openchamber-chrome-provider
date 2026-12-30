@@ -1,4 +1,5 @@
 import fs from 'node:fs/promises';
+import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -130,7 +131,116 @@ export function sanitizeDownloadFilename(rawName) {
   return `${stem}${ext}`;
 }
 
-export function readChromeConfig(env = process.env) {
+export function normalizeCdpUrl(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) {
+    return '';
+  }
+  const parsed = new URL(trimmed);
+  if (
+    parsed.protocol !== 'http:' &&
+    parsed.protocol !== 'https:' &&
+    parsed.protocol !== 'ws:' &&
+    parsed.protocol !== 'wss:'
+  ) {
+    throw new Error(`Unsupported CDP URL protocol "${parsed.protocol}". Expected http, https, ws, or wss.`);
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+export function normalizeViewerUrl(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) {
+    return '';
+  }
+  const parsed = new URL(trimmed);
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error(`Unsupported viewer URL protocol "${parsed.protocol}". Expected http or https.`);
+  }
+  return parsed.toString();
+}
+
+export function sanitizeUrlForDisplay(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    parsed.username = '';
+    parsed.password = '';
+    return parsed.toString().replace(/\/+$/, '');
+  } catch {
+    return null;
+  }
+}
+
+export function extractCdpTarget(raw) {
+  const trimmed = String(raw ?? '').trim();
+  if (!trimmed) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.host || null;
+  } catch {
+    return null;
+  }
+}
+
+export function readPersistedConfigSync(dataDir) {
+  if (!dataDir) {
+    return {};
+  }
+  const configPath = path.join(dataDir, 'config.json');
+  try {
+    const raw = fsSync.readFileSync(configPath, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {};
+    }
+    return parsed;
+  } catch {
+    return {};
+  }
+}
+
+export function readChromeConfig(env = process.env, { dataDir } = {}) {
+  const resolvedDataDir =
+    String(dataDir || '').trim() ||
+    env.OPENCHAMBER_SERVICE_DATA_DIR?.trim() ||
+    path.dirname(FALLBACK_PROFILE_DIR);
+  const persisted = readPersistedConfigSync(resolvedDataDir);
+
+  const rawCdpUrl =
+    env.OPENCHAMBER_CHROME_CDP_URL !== undefined && String(env.OPENCHAMBER_CHROME_CDP_URL).trim() !== ''
+      ? env.OPENCHAMBER_CHROME_CDP_URL
+      : persisted.cdpUrl;
+  let cdpUrl = '';
+  if (rawCdpUrl) {
+    try {
+      cdpUrl = normalizeCdpUrl(rawCdpUrl);
+    } catch {
+      cdpUrl = '';
+    }
+  }
+
+  const rawViewerUrl =
+    env.OPENCHAMBER_CHROME_VIEWER_URL !== undefined && String(env.OPENCHAMBER_CHROME_VIEWER_URL).trim() !== ''
+      ? env.OPENCHAMBER_CHROME_VIEWER_URL
+      : persisted.viewerUrl;
+  let viewerUrl = '';
+  if (rawViewerUrl) {
+    try {
+      viewerUrl = normalizeViewerUrl(rawViewerUrl);
+    } catch {
+      viewerUrl = '';
+    }
+  }
+
+  const mode = cdpUrl ? 'cdp' : 'local';
+  const cdpTarget = cdpUrl ? extractCdpTarget(cdpUrl) : null;
+
   const binOverride = env.OPENCHAMBER_CHROME_BIN?.trim() || env.CHROME_PATH?.trim() || '';
   const headlessMode = parseHeadlessMode(env.OPENCHAMBER_CHROME_HEADLESS);
   // Support legacy CHROME_DISABLE_GPU=1 as fallback when OPENCHAMBER_CHROME_GPU is unset.
@@ -156,6 +266,10 @@ export function readChromeConfig(env = process.env) {
   const disableXvfb = env.CHROME_DISABLE_XVFB === '1';
 
   return {
+    mode,
+    cdpUrl,
+    cdpTarget,
+    viewerUrl: viewerUrl || null,
     binOverride,
     headlessMode,
     gpuMode,

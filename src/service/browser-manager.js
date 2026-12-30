@@ -80,7 +80,11 @@ async function findFreeDisplayNumber() {
 export class BrowserManager {
   constructor(env = process.env) {
     this.config = readChromeConfig(env);
+    this.mode = this.config.mode;
     this.context = null;
+    this.cdpBrowser = null;
+    this.cdpContextPageHandler = null;
+    this.cdpContextCloseHandler = null;
     this.launchPromise = null;
     this.closing = false;
 
@@ -312,12 +316,86 @@ export class BrowserManager {
     }
     this.#clearAllDialogs();
     this.#clearAllFileChoosers();
+    if (this.cdpContextPageHandler && closedContext?.off) {
+      closedContext.off('page', this.cdpContextPageHandler);
+    }
+    if (this.cdpContextCloseHandler && closedContext?.off) {
+      closedContext.off('close', this.cdpContextCloseHandler);
+    }
+    this.cdpContextPageHandler = null;
+    this.cdpContextCloseHandler = null;
+    this.cdpBrowser = null;
     this.context = null;
     this.tabs.clear();
     this.cdpSessions.clear();
     this.activeTabId = null;
     this.notifyContextReset();
     this.notifyActiveTabChanged();
+  }
+
+  #isInternalBrowserPage(page) {
+    try {
+      const url = page.url() || '';
+      return url.startsWith('chrome-extension://') || url.startsWith('devtools://');
+    } catch {
+      return false;
+    }
+  }
+
+  async #connectOverCdp() {
+    const browser = await chromium.connectOverCDP(this.config.cdpUrl);
+    this.cdpBrowser = browser;
+    this.activeDisplay = 'cdp';
+    this.gpuRequested = false;
+    this.gpuBackend = 'external-cdp';
+    this.gpuFallback = false;
+
+    const existingContexts = browser.contexts();
+    const context = existingContexts.length > 0
+      ? existingContexts[0]
+      : await browser.newContext({ acceptDownloads: true });
+
+    this.context = context;
+
+    const onClose = () => {
+      this.#resetContextState(context);
+    };
+    const onPage = (page) => {
+      if (this.pageToId.has(page) || this.#isInternalBrowserPage(page)) {
+        return;
+      }
+      const isBackground = this.pendingBackgroundCount > 0;
+      const record = this.#registerPage(page, {
+        createdByAgent: isBackground,
+        ownerSessionId: null,
+      });
+      if (!isBackground || !this.activeTabId) {
+        this.setActiveTab(record.id);
+      }
+    };
+
+    this.cdpContextCloseHandler = onClose;
+    this.cdpContextPageHandler = onPage;
+    context.on('close', onClose);
+    context.on('page', onPage);
+    browser.on('disconnected', onClose);
+
+    const existingPages = context.pages().filter((page) => !page.isClosed() && !this.#isInternalBrowserPage(page));
+    if (existingPages.length > 0) {
+      for (const page of existingPages) {
+        this.#registerPage(page, { createdByAgent: false, ownerSessionId: null });
+      }
+      const firstId = this.tabs.keys().next().value;
+      if (firstId) {
+        this.setActiveTab(firstId);
+      }
+    } else {
+      const page = await context.newPage();
+      const record = this.#registerPage(page, { createdByAgent: false, ownerSessionId: null });
+      this.setActiveTab(record.id);
+    }
+
+    return context;
   }
 
   async ensureContext() {
@@ -416,6 +494,9 @@ export class BrowserManager {
   }
 
   async #launch() {
+    if (this.mode === 'cdp') {
+      return this.#connectOverCdp();
+    }
     const userDataDir = this.resolveProfileDir();
     const executablePath = await this.resolveChromePath();
     await fs.mkdir(userDataDir, { recursive: true });
@@ -1049,6 +1130,11 @@ export class BrowserManager {
     if (!record || record.page.isClosed()) {
       return false;
     }
+    // In external CDP mode with auto viewport, keep the external Chrome window's native viewport
+    // instead of shrinking the user's full browser window to the sidebar preview dimensions.
+    if (this.mode === 'cdp' && this.viewportMode === 'auto') {
+      return false;
+    }
     const target = this.resolveTargetViewportSize();
     const current = record.page.viewportSize();
     if (current && current.width === target.width && current.height === target.height) {
@@ -1120,13 +1206,15 @@ export class BrowserManager {
     record.ownerSessionId = ownerSessionId ?? null;
     record.openedAt = Date.now();
 
-    const targetSize = this.resolveTargetViewportSize();
-    await page.setViewportSize(targetSize).catch(() => undefined);
-    record.viewport = {
-      mode: this.#inferViewportMode(targetSize.width, targetSize.height),
-      width: targetSize.width,
-      height: targetSize.height,
-    };
+    if (!(this.mode === 'cdp' && this.viewportMode === 'auto')) {
+      const targetSize = this.resolveTargetViewportSize();
+      await page.setViewportSize(targetSize).catch(() => undefined);
+      record.viewport = {
+        mode: this.#inferViewportMode(targetSize.width, targetSize.height),
+        width: targetSize.width,
+        height: targetSize.height,
+      };
+    }
 
     if (!background || !this.activeTabId || !this.tabs.has(this.activeTabId)) {
       this.setActiveTab(record.id);
@@ -1231,20 +1319,25 @@ export class BrowserManager {
     this.surfaceSize = dims;
 
     const tab = await this.ensureActiveTab();
-    if (this.viewportMode === 'auto') {
+    const current = tab.page.viewportSize() ?? tab.viewport;
+    if (this.viewportMode === 'auto' && this.mode !== 'cdp') {
+      if (current && current.width === dims.width && current.height === dims.height) {
+        return { width: dims.width, height: dims.height, changed: false };
+      }
       await tab.page.setViewportSize(dims);
       tab.viewport = {
         mode: this.#inferViewportMode(dims.width, dims.height),
         width: dims.width,
         height: dims.height,
       };
-      return dims;
+      return { width: dims.width, height: dims.height, changed: true };
     }
 
     const activeDims = tab.page.viewportSize() ?? this.resolveTargetViewportSize();
     return {
       width: activeDims.width,
       height: activeDims.height,
+      changed: false,
     };
   }
 
@@ -1292,7 +1385,7 @@ export class BrowserManager {
       }
     }
 
-    if (!changed || this.viewportMode !== 'auto') {
+    if (!changed || this.viewportMode !== 'auto' || this.mode === 'cdp') {
       return false;
     }
     if (!this.context) {
@@ -1475,6 +1568,10 @@ export class BrowserManager {
 
     const size = active.page.viewportSize() ?? this.resolveTargetViewportSize();
     return {
+      mode: this.mode,
+      connected: Boolean(this.context),
+      viewerUrl: this.config.viewerUrl || null,
+      cdpTarget: this.config.cdpTarget || null,
       tabs,
       activeTabId: active.id,
       maxTabs: this.config.maxTabs,
@@ -1507,13 +1604,25 @@ export class BrowserManager {
       await this.detachCdpSession(tabId);
     }
     const context = this.context;
+    if (this.cdpContextPageHandler && context?.off) {
+      context.off('page', this.cdpContextPageHandler);
+    }
+    if (this.cdpContextCloseHandler && context?.off) {
+      context.off('close', this.cdpContextCloseHandler);
+    }
+    this.cdpContextPageHandler = null;
+    this.cdpContextCloseHandler = null;
+    this.cdpBrowser = null;
     this.context = null;
     this.tabs.clear();
     this.activeTabId = null;
-    if (context) {
+    // In external CDP mode, release local sessions only and never kill the user's Chrome instance.
+    if (context && this.mode !== 'cdp') {
       await context.close().catch(() => undefined);
     }
     await this.#cleanupStagedUploads();
-    this.#stopXvfb();
+    if (this.mode !== 'cdp') {
+      this.#stopXvfb();
+    }
   }
 }
