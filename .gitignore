@@ -5,6 +5,8 @@ node_modules/
 *.log
 npm-debug.log*
 /tmp/
+docker/.env
+docker/data/
 
 # OS & Editor files
 .DS_Store
