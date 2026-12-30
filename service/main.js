@@ -585,15 +585,61 @@ var VIEWPORT_PRESETS = {
   tablet: { width: 768, height: 1024 },
   desktop: { width: 1280, height: 800 }
 };
+var ZOOM_LEVELS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
 var MAX_CONSOLE_PROBLEMS = 50;
 var MAX_SURFACE_DIM = 1920;
 var MIN_SURFACE_DIM = 240;
+var MIN_ZOOM_WIDTH = 320;
+var MAX_ZOOM_WIDTH = 2560;
+var MIN_ZOOM_HEIGHT = 320;
+var MAX_ZOOM_HEIGHT = 2e3;
 var MIN_CLIENT_DPR = 1;
 var MAX_CLIENT_DPR = 3;
 var DIALOG_AUTO_DISMISS_MS = 6e4;
 var FILE_CHOOSER_AUTO_CANCEL_MS = 12e4;
 var MAX_DOWNLOAD_HISTORY = 30;
 var DOWNLOAD_RETENTION_MS = 24 * 60 * 60 * 1e3;
+function normalizeZoomPercent(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) {
+    return 100;
+  }
+  const minZoom = ZOOM_LEVELS[0];
+  const maxZoom = ZOOM_LEVELS[ZOOM_LEVELS.length - 1];
+  return Math.max(minZoom, Math.min(maxZoom, Math.round(n)));
+}
+function stepZoomPercent(current, direction) {
+  const cur = normalizeZoomPercent(current);
+  if (direction === "reset") {
+    return 100;
+  }
+  if (direction === "in") {
+    const next = ZOOM_LEVELS.find((level) => level > cur);
+    return next ?? ZOOM_LEVELS[ZOOM_LEVELS.length - 1];
+  }
+  if (direction === "out") {
+    for (let i = ZOOM_LEVELS.length - 1; i >= 0; i -= 1) {
+      if (ZOOM_LEVELS[i] < cur) {
+        return ZOOM_LEVELS[i];
+      }
+    }
+    return ZOOM_LEVELS[0];
+  }
+  return cur;
+}
+function applyZoomToViewport(baseSize, zoomPercent = 100) {
+  const baseWidth = Math.max(MIN_SURFACE_DIM, Math.round(Number(baseSize?.width) || 1280));
+  const baseHeight = Math.max(MIN_SURFACE_DIM, Math.round(Number(baseSize?.height) || 800));
+  const zoom = normalizeZoomPercent(zoomPercent);
+  if (zoom === 100) {
+    return { width: baseWidth, height: baseHeight };
+  }
+  const factor = zoom / 100;
+  return {
+    width: Math.max(MIN_ZOOM_WIDTH, Math.min(MAX_ZOOM_WIDTH, Math.round(baseWidth / factor))),
+    height: Math.max(MIN_ZOOM_HEIGHT, Math.min(MAX_ZOOM_HEIGHT, Math.round(baseHeight / factor)))
+  };
+}
 function clampClientDpr(value) {
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) {
@@ -662,6 +708,7 @@ var BrowserManager = class {
     this.activeTabId = null;
     this.pendingBackgroundCount = 0;
     this.viewportMode = "auto";
+    this.zoomPercent = 100;
     this.clientDpr = 1;
     this.hasHostSurfaceResize = false;
     this.rawHostSurfaceSize = null;
@@ -735,7 +782,44 @@ var BrowserManager = class {
   async resolveChromePath() {
     return resolveChromeBinary({ binOverride: this.config.binOverride });
   }
-  resolveTargetViewportSize() {
+  shouldPreserveExternalViewport() {
+    return this.mode === "cdp" && this.viewportMode === "auto" && this.zoomPercent === 100;
+  }
+  getTabViewportSize(tab) {
+    if (this.shouldPreserveExternalViewport()) {
+      if (tab?.nativeViewport?.width > 0 && tab?.nativeViewport?.height > 0) {
+        return { width: tab.nativeViewport.width, height: tab.nativeViewport.height };
+      }
+      if (tab?.viewportOverridden) {
+        return this.resolveTargetViewportSize();
+      }
+    }
+    const pageViewport = tab?.page?.viewportSize?.();
+    if (pageViewport?.width > 0 && pageViewport?.height > 0) {
+      return pageViewport;
+    }
+    if (tab?.nativeViewport?.width > 0 && tab?.nativeViewport?.height > 0) {
+      return { width: tab.nativeViewport.width, height: tab.nativeViewport.height };
+    }
+    return this.resolveTargetViewportSize();
+  }
+  async #restoreExternalNativeViewport(tab) {
+    try {
+      const cdp = await this.getOrCreateCdpSession(tab);
+      await cdp.send("Emulation.clearDeviceMetricsOverride");
+      const metrics = await cdp.send("Page.getLayoutMetrics").catch(() => null);
+      const cssViewport = metrics?.cssVisualViewport ?? metrics?.visualViewport ?? metrics?.cssLayoutViewport ?? metrics?.layoutViewport;
+      const width = Math.round(Number(cssViewport?.clientWidth) || 0);
+      const height = Math.round(Number(cssViewport?.clientHeight) || 0);
+      if (width > 0 && height > 0) {
+        tab.nativeViewport = { width, height };
+      }
+    } catch {
+    }
+    tab.viewport = null;
+    return this.getTabViewportSize(tab);
+  }
+  #resolveBaseViewportSize() {
     if (this.viewportMode === "desktop") {
       return { ...VIEWPORT_PRESETS.desktop };
     }
@@ -749,6 +833,9 @@ var BrowserManager = class {
       return { ...this.panelHintSize };
     }
     return { ...this.surfaceSize };
+  }
+  resolveTargetViewportSize() {
+    return applyZoomToViewport(this.#resolveBaseViewportSize(), this.zoomPercent);
   }
   async #ensureXvfb() {
     if (this.xvfbProc && this.xvfbProc.exitCode === null && this.xvfbDisplay) {
@@ -1561,15 +1648,16 @@ var BrowserManager = class {
     if (!record || record.page.isClosed()) {
       return false;
     }
-    if (this.mode === "cdp" && this.viewportMode === "auto") {
+    if (this.shouldPreserveExternalViewport()) {
       return false;
     }
     const target = this.resolveTargetViewportSize();
     const current = record.page.viewportSize();
-    if (current && current.width === target.width && current.height === target.height) {
+    if (current && current.width === target.width && current.height === target.height && record.viewport !== null) {
       return false;
     }
     await record.page.setViewportSize(target);
+    record.viewportOverridden = true;
     record.viewport = {
       mode: this.viewportMode === "auto" ? this.#inferViewportMode(target.width, target.height) : this.viewportMode,
       width: target.width,
@@ -1630,9 +1718,10 @@ var BrowserManager = class {
     record.createdByAgent = Boolean(createdByAgent);
     record.ownerSessionId = ownerSessionId ?? null;
     record.openedAt = Date.now();
-    if (!(this.mode === "cdp" && this.viewportMode === "auto")) {
+    if (!this.shouldPreserveExternalViewport()) {
       const targetSize = this.resolveTargetViewportSize();
       await page.setViewportSize(targetSize).catch(() => void 0);
+      record.viewportOverridden = true;
       record.viewport = {
         mode: this.#inferViewportMode(targetSize.width, targetSize.height),
         width: targetSize.width,
@@ -1734,17 +1823,19 @@ var BrowserManager = class {
     this.surfaceSize = dims;
     const tab = await this.ensureActiveTab();
     const current = tab.page.viewportSize() ?? tab.viewport;
-    if (this.viewportMode === "auto" && this.mode !== "cdp") {
-      if (current && current.width === dims.width && current.height === dims.height) {
-        return { width: dims.width, height: dims.height, changed: false };
+    if (this.viewportMode === "auto" && !this.shouldPreserveExternalViewport()) {
+      const target = applyZoomToViewport(dims, this.zoomPercent);
+      if (current && current.width === target.width && current.height === target.height) {
+        return { width: target.width, height: target.height, changed: false };
       }
-      await tab.page.setViewportSize(dims);
+      await tab.page.setViewportSize(target);
+      tab.viewportOverridden = true;
       tab.viewport = {
-        mode: this.#inferViewportMode(dims.width, dims.height),
-        width: dims.width,
-        height: dims.height
+        mode: this.#inferViewportMode(target.width, target.height),
+        width: target.width,
+        height: target.height
       };
-      return { width: dims.width, height: dims.height, changed: true };
+      return { width: target.width, height: target.height, changed: true };
     }
     const activeDims = tab.page.viewportSize() ?? this.resolveTargetViewportSize();
     return {
@@ -1785,7 +1876,7 @@ var BrowserManager = class {
         }
       }
     }
-    if (!changed || this.viewportMode !== "auto" || this.mode === "cdp") {
+    if (!changed || this.viewportMode !== "auto" || this.shouldPreserveExternalViewport()) {
       return false;
     }
     if (!this.context) {
@@ -1806,15 +1897,46 @@ var BrowserManager = class {
       throw new Error(`Unsupported viewport mode "${mode}".`);
     }
     this.viewportMode = mode;
-    const target = this.resolveTargetViewportSize();
     const tab = await this.ensureActiveTab();
+    if (this.shouldPreserveExternalViewport()) {
+      return this.#restoreExternalNativeViewport(tab);
+    }
+    const target = this.resolveTargetViewportSize();
     await tab.page.setViewportSize(target);
+    tab.viewportOverridden = true;
     tab.viewport = {
       mode: mode === "auto" ? this.#inferViewportMode(target.width, target.height) : mode,
       width: target.width,
       height: target.height
     };
     return target;
+  }
+  async setZoomPercent(nextPercent) {
+    const targetZoom = normalizeZoomPercent(nextPercent);
+    const prevZoom = this.zoomPercent;
+    this.zoomPercent = targetZoom;
+    const tab = await this.ensureActiveTab();
+    if (this.shouldPreserveExternalViewport()) {
+      const restored = prevZoom !== 100 ? await this.#restoreExternalNativeViewport(tab) : this.getTabViewportSize(tab);
+      return { zoomPercent: this.zoomPercent, changed: prevZoom !== targetZoom, viewport: restored };
+    }
+    const target = this.resolveTargetViewportSize();
+    const current = tab.page.viewportSize();
+    const viewportChanged = !current || current.width !== target.width || current.height !== target.height || tab.viewport === null;
+    if (viewportChanged) {
+      await tab.page.setViewportSize(target);
+      tab.viewportOverridden = true;
+      tab.viewport = {
+        mode: this.viewportMode === "auto" ? this.#inferViewportMode(target.width, target.height) : this.viewportMode,
+        width: target.width,
+        height: target.height
+      };
+    }
+    return {
+      zoomPercent: this.zoomPercent,
+      changed: prevZoom !== targetZoom || viewportChanged,
+      viewport: target
+    };
   }
   async setTabViewport(record, modeOrDims) {
     if (typeof modeOrDims === "string") {
@@ -1951,7 +2073,7 @@ var BrowserManager = class {
       canGoForward = history.currentIndex < history.entries.length - 1;
     } catch {
     }
-    const size = active.page.viewportSize() ?? this.resolveTargetViewportSize();
+    const size = this.getTabViewportSize(active);
     return {
       mode: this.mode,
       connected: Boolean(this.context),
@@ -1967,6 +2089,7 @@ var BrowserManager = class {
       loading: Boolean(active.loading),
       lastError: active.lastError,
       viewportMode: this.viewportMode,
+      zoomPercent: this.zoomPercent,
       viewport: { width: size.width, height: size.height },
       clientDpr: this.clientDpr,
       pendingDialog: this.getPendingDialog(active.id),
@@ -2932,9 +3055,22 @@ function checkFrameSeqStaleness({
   return { frameMeta: latestFrame, needsRefreshFrame: isBeforeCurrentEpoch };
 }
 var QUALITY_PRESETS = {
-  smooth: { jpegQuality: 68, everyNthFrame: 1 },
-  hd: { jpegQuality: 88, everyNthFrame: 1 }
+  smooth: { jpegQuality: 52, everyNthFrame: 1, maxEdge: 960 },
+  hd: { jpegQuality: 82, everyNthFrame: 1, maxEdge: 1600 }
 };
+function computeScreencastBounds(viewportWidth, viewportHeight, maxEdge) {
+  const vw = Math.max(1, Math.round(Number(viewportWidth) || 1));
+  const vh = Math.max(1, Math.round(Number(viewportHeight) || 1));
+  const limit = Math.round(Number(maxEdge) || 0);
+  if (limit <= 0 || Math.max(vw, vh) <= limit) {
+    return { maxWidth: vw, maxHeight: vh };
+  }
+  const scale = limit / Math.max(vw, vh);
+  return {
+    maxWidth: Math.max(1, Math.round(vw * scale)),
+    maxHeight: Math.max(1, Math.round(vh * scale))
+  };
+}
 var MOUSE_BUTTON_MAP = {
   0: "left",
   1: "middle",
@@ -3282,7 +3418,13 @@ var SurfaceManager = class {
       if (bytes.length === 0) {
         return;
       }
-      const size = tab.page.viewportSize() ?? this.browserManager.resolveTargetViewportSize();
+      if (this.browserManager.shouldPreserveExternalViewport() && Number(event.metadata?.deviceWidth) > 0 && Number(event.metadata?.deviceHeight) > 0) {
+        tab.nativeViewport = {
+          width: Math.round(event.metadata.deviceWidth),
+          height: Math.round(event.metadata.deviceHeight)
+        };
+      }
+      const size = this.browserManager.getTabViewportSize(tab);
       const jpegDims = readJpegDimensions(bytes);
       const width = Math.max(1, Math.round(jpegDims?.width || event.metadata?.deviceWidth || size.width));
       const height = Math.max(1, Math.round(jpegDims?.height || event.metadata?.deviceHeight || size.height));
@@ -3349,13 +3491,14 @@ var SurfaceManager = class {
     if (this.screencastRunning && this.attachedTabId === tab.id) {
       return;
     }
-    const size = tab.page.viewportSize() ?? this.browserManager.resolveTargetViewportSize();
+    const size = this.browserManager.getTabViewportSize(tab);
     const preset = QUALITY_PRESETS[this.qualityMode] ?? QUALITY_PRESETS.smooth;
+    const bounds = computeScreencastBounds(size.width, size.height, preset.maxEdge);
     await cdp.send("Page.startScreencast", {
       format: "jpeg",
       quality: preset.jpegQuality,
-      maxWidth: size.width,
-      maxHeight: size.height,
+      maxWidth: bounds.maxWidth,
+      maxHeight: bounds.maxHeight,
       everyNthFrame: preset.everyNthFrame
     });
     this.screencastRunning = true;
@@ -3398,6 +3541,7 @@ var SurfaceManager = class {
     const tab = await this.browserManager.ensureActiveTab();
     const cdp = await this.#ensureCdp(tab);
     const preset = QUALITY_PRESETS[this.qualityMode] ?? QUALITY_PRESETS.smooth;
+    const size = this.browserManager.getTabViewportSize(tab);
     const result = await cdp.send("Page.captureScreenshot", {
       format: "jpeg",
       quality: preset.jpegQuality
@@ -3409,7 +3553,6 @@ var SurfaceManager = class {
     if (bytes.length === 0) {
       return null;
     }
-    const size = tab.page.viewportSize() ?? this.browserManager.resolveTargetViewportSize();
     const jpegDims = readJpegDimensions(bytes);
     const width = Math.max(1, Math.round(jpegDims?.width || size.width));
     const height = Math.max(1, Math.round(jpegDims?.height || size.height));
@@ -3513,7 +3656,7 @@ var SurfaceManager = class {
     if (this.#hasActiveViewers() && !this.screencastRunning) {
       void this.#startScreencast(tab).catch(() => void 0);
     }
-    const viewport = tab.page.viewportSize() ?? this.browserManager.resolveTargetViewportSize();
+    const viewport = this.browserManager.getTabViewportSize(tab);
     const frameSize = {
       width: frameMeta?.width || viewport.width,
       height: frameMeta?.height || viewport.height
@@ -3983,6 +4126,7 @@ var server = http.createServer(async (req, res) => {
         cdpTarget: browserManager.config.cdpTarget,
         viewerUrl: browserManager.config.viewerUrl,
         viewportMode: browserManager.viewportMode,
+        zoomPercent: browserManager.zoomPercent,
         clientDpr: browserManager.clientDpr,
         gpuRequested: browserManager.gpuRequested,
         gpuBackend: browserManager.gpuBackend,
@@ -4094,6 +4238,31 @@ var server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: "Provide mode, hintWidth, or dpr" });
         return;
       }
+      const state = await getUiState();
+      sendJson(res, 200, state);
+      return;
+    }
+    if (method === "POST" && pathname === "/ui/zoom") {
+      const payload = parseJsonBody(await readBody(req));
+      if (!payload) {
+        sendJson(res, 400, { error: "Invalid zoom payload" });
+        return;
+      }
+      let targetZoom;
+      if (typeof payload.action === "string") {
+        if (payload.action !== "in" && payload.action !== "out" && payload.action !== "reset") {
+          sendJson(res, 400, { error: "action must be in, out, or reset" });
+          return;
+        }
+        targetZoom = stepZoomPercent(browserManager.zoomPercent, payload.action);
+      } else if (payload.percent !== void 0 && Number.isFinite(Number(payload.percent))) {
+        targetZoom = normalizeZoomPercent(payload.percent);
+      } else {
+        sendJson(res, 400, { error: "Provide action (in/out/reset) or numeric percent" });
+        return;
+      }
+      await browserManager.setZoomPercent(targetZoom);
+      await surfaceManager.handleViewportChanged();
       const state = await getUiState();
       sendJson(res, 200, state);
       return;

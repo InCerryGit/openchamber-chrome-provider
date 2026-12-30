@@ -22,6 +22,9 @@ const iconCopied = document.getElementById('icon-copied');
 const imeBtn = document.getElementById('btn-ime');
 const inputModeBtn = document.getElementById('btn-input-mode');
 const viewportSelect = document.getElementById('viewport-select');
+const zoomOutBtn = document.getElementById('btn-zoom-out');
+const zoomResetBtn = document.getElementById('btn-zoom-reset');
+const zoomInBtn = document.getElementById('btn-zoom-in');
 const qualityBtn = document.getElementById('btn-quality');
 const downloadsBtn = document.getElementById('btn-downloads');
 const downloadsBadge = document.getElementById('downloads-badge');
@@ -32,6 +35,9 @@ const moreOverlay = document.getElementById('more-overlay');
 const moreForwardBtn = document.getElementById('btn-more-forward');
 const moreCopyBtn = document.getElementById('btn-more-copy');
 const moreViewportSelect = document.getElementById('more-viewport-select');
+const moreZoomOutBtn = document.getElementById('btn-more-zoom-out');
+const moreZoomResetBtn = document.getElementById('btn-more-zoom-reset');
+const moreZoomInBtn = document.getElementById('btn-more-zoom-in');
 const moreQualityBtn = document.getElementById('btn-more-quality');
 const moreDownloadsBtn = document.getElementById('btn-more-downloads');
 const moreFullChromeBtn = document.getElementById('btn-more-full-chrome');
@@ -416,6 +422,12 @@ function renderState(state) {
   imeBtn.disabled = busy;
   inputModeBtn.disabled = busy;
   viewportSelect.disabled = busy;
+  zoomOutBtn.disabled = busy;
+  zoomResetBtn.disabled = busy;
+  zoomInBtn.disabled = busy;
+  moreZoomOutBtn.disabled = busy;
+  moreZoomResetBtn.disabled = busy;
+  moreZoomInBtn.disabled = busy;
   qualityBtn.disabled = busy;
   moreBtn.disabled = busy;
 
@@ -478,6 +490,20 @@ function renderState(state) {
   qualityBtn.title = isHd ? '当前：高清画质 (点击切换流畅)' : '当前：流畅画质 (点击切换高清)';
   moreQualityBtn.textContent = isHd ? '高清' : '流畅';
   moreQualityBtn.dataset.active = isHd ? 'true' : 'false';
+
+  const zoom = Number.isFinite(Number(state.zoomPercent)) ? Math.round(Number(state.zoomPercent)) : 100;
+  const zoomLabel = `${zoom}%`;
+  const zoomActive = zoom !== 100 ? 'true' : 'false';
+  zoomResetBtn.textContent = zoomLabel;
+  zoomResetBtn.dataset.active = zoomActive;
+  zoomResetBtn.disabled = busy;
+  zoomOutBtn.disabled = busy || zoom <= 50;
+  zoomInBtn.disabled = busy || zoom >= 200;
+  moreZoomResetBtn.textContent = zoomLabel;
+  moreZoomResetBtn.dataset.active = zoomActive;
+  moreZoomResetBtn.disabled = busy;
+  moreZoomOutBtn.disabled = busy || zoom <= 50;
+  moreZoomInBtn.disabled = busy || zoom >= 200;
 
   const unseen = state.unseenAgentTab;
   if (unseen && unseen.id && unseen.id !== state.activeTabId) {
@@ -887,9 +913,45 @@ inputModeBtn.addEventListener('click', () => {
   void runAction(() => callService('POST', '/ui/input-mode', { mode: next }));
 });
 
+function triggerZoom(action) {
+  void runAction(() => callService('POST', '/ui/zoom', { action }));
+}
+
+function isEditableElement(el) {
+  if (!el || !(el instanceof HTMLElement)) {
+    return false;
+  }
+  const tag = el.tagName;
+  return tag === 'INPUT' || tag === 'TEXTAREA' || el.isContentEditable;
+}
+
 viewportSelect.addEventListener('change', () => {
   const mode = viewportSelect.value;
   void runAction(() => callService('POST', '/ui/viewport', { mode }));
+});
+
+zoomOutBtn.addEventListener('click', () => {
+  triggerZoom('out');
+});
+
+zoomResetBtn.addEventListener('click', () => {
+  triggerZoom('reset');
+});
+
+zoomInBtn.addEventListener('click', () => {
+  triggerZoom('in');
+});
+
+moreZoomOutBtn.addEventListener('click', () => {
+  triggerZoom('out');
+});
+
+moreZoomResetBtn.addEventListener('click', () => {
+  triggerZoom('reset');
+});
+
+moreZoomInBtn.addEventListener('click', () => {
+  triggerZoom('in');
 });
 
 qualityBtn.addEventListener('click', () => {
@@ -1013,6 +1075,20 @@ window.addEventListener('keydown', (event) => {
     if (moreOverlay.dataset.open === 'true' || downloadsOverlay.dataset.open === 'true') {
       event.preventDefault();
       closeTransientOverlays();
+    }
+    return;
+  }
+
+  if ((event.ctrlKey || event.metaKey) && !event.altKey && !isEditableElement(event.target)) {
+    if (event.key === '=' || event.key === '+') {
+      event.preventDefault();
+      triggerZoom('in');
+    } else if (event.key === '-' || event.key === '_') {
+      event.preventDefault();
+      triggerZoom('out');
+    } else if (event.key === '0') {
+      event.preventDefault();
+      triggerZoom('reset');
     }
   }
 });

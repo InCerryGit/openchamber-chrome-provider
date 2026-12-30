@@ -29,13 +29,18 @@ import {
 } from '../src/service/config.js';
 import {
   BrowserManager,
+  applyZoomToViewport,
   clampClientDpr,
   computeLogicalSurfaceSize,
   normalizeSurfaceDimensions,
+  normalizeZoomPercent,
+  stepZoomPercent,
 } from '../src/service/browser-manager.js';
 import {
+  QUALITY_PRESETS,
   StaleInputError,
   checkFrameSeqStaleness,
+  computeScreencastBounds,
   isScrollGesture,
   isSensitiveFieldMeta,
   mapFrameCoords,
@@ -530,4 +535,62 @@ test('mergeProviderConfig updates cdpUrl/viewerUrl, preserves unknown keys, and 
   assert.deepEqual(JSON.parse(cleared.text), {
     customNote: 'keep-me',
   });
+});
+
+test('zoom helpers normalize, step through presets, and apply inverse viewport scaling safely', () => {
+  assert.equal(normalizeZoomPercent(undefined), 100);
+  assert.equal(normalizeZoomPercent(10), 50);
+  assert.equal(normalizeZoomPercent(250), 200);
+  assert.equal(normalizeZoomPercent(124.6), 125);
+
+  assert.equal(stepZoomPercent(100, 'in'), 110);
+  assert.equal(stepZoomPercent(110, 'in'), 125);
+  assert.equal(stepZoomPercent(200, 'in'), 200);
+  assert.equal(stepZoomPercent(100, 'out'), 90);
+  assert.equal(stepZoomPercent(50, 'out'), 50);
+  assert.equal(stepZoomPercent(150, 'reset'), 100);
+
+  // 100% keeps base size intact.
+  assert.deepEqual(applyZoomToViewport({ width: 1280, height: 800 }, 100), { width: 1280, height: 800 });
+  // Zooming out (75%) expands logical viewport so more content fits on screen.
+  assert.deepEqual(applyZoomToViewport({ width: 1200, height: 750 }, 75), { width: 1600, height: 1000 });
+  // Zooming in (125%) shrinks logical viewport so text and buttons appear larger.
+  assert.deepEqual(applyZoomToViewport({ width: 1000, height: 800 }, 125), { width: 800, height: 640 });
+  // Extreme zoom clamps cleanly to safe bounds (320..2560 x 320..2000).
+  assert.deepEqual(applyZoomToViewport({ width: 1920, height: 1200 }, 50), { width: 2560, height: 2000 });
+  assert.deepEqual(applyZoomToViewport({ width: 500, height: 500 }, 200), { width: 320, height: 320 });
+});
+
+test('computeScreencastBounds caps max edge preserving aspect ratio and mapFrameCoords stays exact', () => {
+  assert.equal(QUALITY_PRESETS.smooth.jpegQuality, 52);
+  assert.equal(QUALITY_PRESETS.smooth.maxEdge, 960);
+  assert.equal(QUALITY_PRESETS.hd.jpegQuality, 82);
+  assert.equal(QUALITY_PRESETS.hd.maxEdge, 1600);
+
+  // Landscape 1280x800 downscaled for smooth (maxEdge=960) -> 960x600.
+  const smoothLandscape = computeScreencastBounds(1280, 800, QUALITY_PRESETS.smooth.maxEdge);
+  assert.deepEqual(smoothLandscape, { maxWidth: 960, maxHeight: 600 });
+
+  // Portrait 720x1280 downscaled for smooth (maxEdge=960) -> 540x960.
+  const smoothPortrait = computeScreencastBounds(720, 1280, QUALITY_PRESETS.smooth.maxEdge);
+  assert.deepEqual(smoothPortrait, { maxWidth: 540, maxHeight: 960 });
+
+  // Small viewport (800x600) is not upscaled.
+  assert.deepEqual(computeScreencastBounds(800, 600, 960), { maxWidth: 800, maxHeight: 600 });
+
+  // Clicking center & corner on a 960x600 downscaled frame maps accurately to 1280x800 logical CSS viewport.
+  const frameSize = { width: smoothLandscape.maxWidth, height: smoothLandscape.maxHeight };
+  const viewportSize = { width: 1280, height: 800 };
+  assert.deepEqual(mapFrameCoords(480, 300, frameSize, viewportSize), { x: 640, y: 400 });
+  assert.deepEqual(mapFrameCoords(240, 150, frameSize, viewportSize), { x: 320, y: 200 });
+  assert.deepEqual(mapFrameCoords(960, 600, frameSize, viewportSize), { x: 1280, y: 800 });
+
+  // Also verify zoomed logical viewport (1600x1000 at 75% zoom) downscaled to 960x600 frame.
+  const zoomedViewport = applyZoomToViewport({ width: 1200, height: 750 }, 75);
+  const zoomedBounds = computeScreencastBounds(zoomedViewport.width, zoomedViewport.height, 960);
+  assert.deepEqual(zoomedBounds, { maxWidth: 960, maxHeight: 600 });
+  assert.deepEqual(
+    mapFrameCoords(480, 300, { width: zoomedBounds.maxWidth, height: zoomedBounds.maxHeight }, zoomedViewport),
+    { x: 800, y: 500 },
+  );
 });

@@ -22,7 +22,7 @@ import {
   readSurfaceInputBatch,
   readSurfaceResizeRequest,
 } from '@openchamber/sdk';
-import { BrowserManager } from './browser-manager.js';
+import { BrowserManager, normalizeZoomPercent, stepZoomPercent } from './browser-manager.js';
 import { handleBrowserAction } from './browser-actions.js';
 import { normalizeUserUrl } from './config.js';
 import { StaleInputError, SurfaceManager, sanitizeHeaderTitle } from './surface.js';
@@ -266,6 +266,7 @@ const server = http.createServer(async (req, res) => {
         cdpTarget: browserManager.config.cdpTarget,
         viewerUrl: browserManager.config.viewerUrl,
         viewportMode: browserManager.viewportMode,
+        zoomPercent: browserManager.zoomPercent,
         clientDpr: browserManager.clientDpr,
         gpuRequested: browserManager.gpuRequested,
         gpuBackend: browserManager.gpuBackend,
@@ -380,6 +381,32 @@ const server = http.createServer(async (req, res) => {
         sendJson(res, 400, { error: 'Provide mode, hintWidth, or dpr' });
         return;
       }
+      const state = await getUiState();
+      sendJson(res, 200, state);
+      return;
+    }
+
+    if (method === 'POST' && pathname === '/ui/zoom') {
+      const payload = parseJsonBody(await readBody(req));
+      if (!payload) {
+        sendJson(res, 400, { error: 'Invalid zoom payload' });
+        return;
+      }
+      let targetZoom;
+      if (typeof payload.action === 'string') {
+        if (payload.action !== 'in' && payload.action !== 'out' && payload.action !== 'reset') {
+          sendJson(res, 400, { error: 'action must be in, out, or reset' });
+          return;
+        }
+        targetZoom = stepZoomPercent(browserManager.zoomPercent, payload.action);
+      } else if (payload.percent !== undefined && Number.isFinite(Number(payload.percent))) {
+        targetZoom = normalizeZoomPercent(payload.percent);
+      } else {
+        sendJson(res, 400, { error: 'Provide action (in/out/reset) or numeric percent' });
+        return;
+      }
+      await browserManager.setZoomPercent(targetZoom);
+      await surfaceManager.handleViewportChanged();
       const state = await getUiState();
       sendJson(res, 200, state);
       return;

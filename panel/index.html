@@ -305,6 +305,54 @@
         padding: 0 6px;
       }
 
+      .zoom-group {
+        flex: 0 0 auto;
+        display: inline-flex;
+        align-items: center;
+        height: 28px;
+        border: 1px solid var(--oc-border, rgba(128, 128, 128, 0.3));
+        border-radius: calc(var(--oc-radius, 8px) - 2px);
+        background: var(--oc-elevated, rgba(128, 128, 128, 0.12));
+        overflow: hidden;
+      }
+
+      .zoom-btn {
+        height: 100%;
+        padding: 0 6px;
+        border: 0;
+        background: transparent;
+        color: var(--oc-fg, inherit);
+        font: inherit;
+        font-size: 11.5px;
+        font-weight: 500;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+      }
+
+      .zoom-btn:hover:not(:disabled) {
+        background: var(--oc-hover, rgba(128, 128, 128, 0.22));
+      }
+
+      .zoom-btn:disabled {
+        opacity: 0.38;
+        cursor: default;
+      }
+
+      .zoom-value {
+        min-width: 40px;
+        padding: 0 4px;
+        border-left: 1px solid var(--oc-border, rgba(128, 128, 128, 0.22));
+        border-right: 1px solid var(--oc-border, rgba(128, 128, 128, 0.22));
+        font-variant-numeric: tabular-nums;
+      }
+
+      .zoom-value[data-active="true"] {
+        color: var(--oc-primary, #3b82f6);
+      }
+
       /* Bottom 2px loading progress bar */
       .progress-track {
         position: absolute;
@@ -603,6 +651,12 @@
           <option value="mobile">手机</option>
         </select>
 
+        <div class="zoom-group desktop-only" role="group" aria-label="页面缩放">
+          <button id="btn-zoom-out" class="zoom-btn" type="button" title="缩小 (Ctrl/Cmd -)" aria-label="Zoom out">−</button>
+          <button id="btn-zoom-reset" class="zoom-btn zoom-value" type="button" data-active="false" title="重置缩放为 100% (Ctrl/Cmd 0)" aria-label="Reset zoom">100%</button>
+          <button id="btn-zoom-in" class="zoom-btn" type="button" title="放大 (Ctrl/Cmd +)" aria-label="Zoom in">+</button>
+        </div>
+
         <button id="btn-quality" class="pill-btn desktop-only" type="button" title="切换画面清晰度" aria-label="Quality mode">
           流畅
         </button>
@@ -634,6 +688,11 @@
             <option value="desktop">桌面</option>
             <option value="mobile">手机</option>
           </select>
+          <div class="zoom-group" role="group" aria-label="页面缩放">
+            <button id="btn-more-zoom-out" class="zoom-btn" type="button" title="缩小" aria-label="Zoom out">−</button>
+            <button id="btn-more-zoom-reset" class="zoom-btn zoom-value" type="button" data-active="false" title="重置缩放为 100%" aria-label="Reset zoom">100%</button>
+            <button id="btn-more-zoom-in" class="zoom-btn" type="button" title="放大" aria-label="Zoom in">+</button>
+          </div>
           <button id="btn-more-quality" class="pill-btn" type="button" title="切换清晰度">流畅</button>
           <button id="btn-more-downloads" class="pill-btn" type="button" title="下载列表">下载</button>
           <button id="btn-more-full-chrome" class="pill-btn" type="button" style="display:none" title="打开完整 Chrome">完整 Chrome ↗</button>

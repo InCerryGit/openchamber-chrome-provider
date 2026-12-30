@@ -102,9 +102,23 @@ export function checkFrameSeqStaleness({
 }
 
 export const QUALITY_PRESETS = {
-  smooth: { jpegQuality: 68, everyNthFrame: 1 },
-  hd: { jpegQuality: 88, everyNthFrame: 1 },
+  smooth: { jpegQuality: 52, everyNthFrame: 1, maxEdge: 960 },
+  hd: { jpegQuality: 82, everyNthFrame: 1, maxEdge: 1600 },
 };
+
+export function computeScreencastBounds(viewportWidth, viewportHeight, maxEdge) {
+  const vw = Math.max(1, Math.round(Number(viewportWidth) || 1));
+  const vh = Math.max(1, Math.round(Number(viewportHeight) || 1));
+  const limit = Math.round(Number(maxEdge) || 0);
+  if (limit <= 0 || Math.max(vw, vh) <= limit) {
+    return { maxWidth: vw, maxHeight: vh };
+  }
+  const scale = limit / Math.max(vw, vh);
+  return {
+    maxWidth: Math.max(1, Math.round(vw * scale)),
+    maxHeight: Math.max(1, Math.round(vh * scale)),
+  };
+}
 
 const MOUSE_BUTTON_MAP = {
   0: 'left',
@@ -511,7 +525,17 @@ export class SurfaceManager {
       if (bytes.length === 0) {
         return;
       }
-      const size = tab.page.viewportSize() ?? this.browserManager.resolveTargetViewportSize();
+      if (
+        this.browserManager.shouldPreserveExternalViewport() &&
+        Number(event.metadata?.deviceWidth) > 0 &&
+        Number(event.metadata?.deviceHeight) > 0
+      ) {
+        tab.nativeViewport = {
+          width: Math.round(event.metadata.deviceWidth),
+          height: Math.round(event.metadata.deviceHeight),
+        };
+      }
+      const size = this.browserManager.getTabViewportSize(tab);
       const jpegDims = readJpegDimensions(bytes);
       const width = Math.max(1, Math.round(jpegDims?.width || event.metadata?.deviceWidth || size.width));
       const height = Math.max(1, Math.round(jpegDims?.height || event.metadata?.deviceHeight || size.height));
@@ -588,13 +612,14 @@ export class SurfaceManager {
     if (this.screencastRunning && this.attachedTabId === tab.id) {
       return;
     }
-    const size = tab.page.viewportSize() ?? this.browserManager.resolveTargetViewportSize();
+    const size = this.browserManager.getTabViewportSize(tab);
     const preset = QUALITY_PRESETS[this.qualityMode] ?? QUALITY_PRESETS.smooth;
+    const bounds = computeScreencastBounds(size.width, size.height, preset.maxEdge);
     await cdp.send('Page.startScreencast', {
       format: 'jpeg',
       quality: preset.jpegQuality,
-      maxWidth: size.width,
-      maxHeight: size.height,
+      maxWidth: bounds.maxWidth,
+      maxHeight: bounds.maxHeight,
       everyNthFrame: preset.everyNthFrame,
     });
     this.screencastRunning = true;
@@ -643,6 +668,9 @@ export class SurfaceManager {
     const tab = await this.browserManager.ensureActiveTab();
     const cdp = await this.#ensureCdp(tab);
     const preset = QUALITY_PRESETS[this.qualityMode] ?? QUALITY_PRESETS.smooth;
+    const size = this.browserManager.getTabViewportSize(tab);
+    // Avoid passing `clip` to Page.captureScreenshot because clip x/y are document coordinates
+    // and would capture the top of the page instead of the current scroll viewport.
     const result = await cdp.send('Page.captureScreenshot', {
       format: 'jpeg',
       quality: preset.jpegQuality,
@@ -654,7 +682,6 @@ export class SurfaceManager {
     if (bytes.length === 0) {
       return null;
     }
-    const size = tab.page.viewportSize() ?? this.browserManager.resolveTargetViewportSize();
     const jpegDims = readJpegDimensions(bytes);
     const width = Math.max(1, Math.round(jpegDims?.width || size.width));
     const height = Math.max(1, Math.round(jpegDims?.height || size.height));
@@ -777,7 +804,7 @@ export class SurfaceManager {
       void this.#startScreencast(tab).catch(() => undefined);
     }
 
-    const viewport = tab.page.viewportSize() ?? this.browserManager.resolveTargetViewportSize();
+    const viewport = this.browserManager.getTabViewportSize(tab);
     const frameSize = {
       width: frameMeta?.width || viewport.width,
       height: frameMeta?.height || viewport.height,

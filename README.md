@@ -16,7 +16,7 @@ Run a real Google Chrome / Chromium instance on your Linux server, WSL2 workstat
 | Cookies & login state across devices | Tied to client / session | Stored on server; survives laptop sleep & device switches |
 | Real Chrome binary & anti-bot hygiene | Headless / bundled | Official Chrome/Chromium, headed via private `Xvfb`, no `navigator` tampering |
 | GPU hardware acceleration | Software | Auto-detects WSL2 D3D12 (`/dev/dxg`) & Linux EGL (`/dev/dri/renderD*`), auto-fallback |
-| Mobile & CJK IME usability | Basic canvas | Adaptive 76px toolbar, inline local IME input bar, `scroll`/`drag` mode toggle, HiDPI DPR scaling |
+| Mobile & CJK IME usability | Basic canvas | Adaptive 76px toolbar, inline local IME input bar, `scroll`/`drag` mode toggle, HiDPI DPR scaling, `50%`–`200%` zero-injection page zoom, low-latency `smooth` (`maxEdge: 960`, q=52) / `hd` streaming |
 | Native dialogs, downloads & uploads | Limited | Inline `alert`/`confirm`/`prompt` bar, download manager, `filechooser` upload (up to 64 MiB) |
 | Sensitive field isolation | Standard | Excludes passwords, OTPs, and card inputs from Agent snapshots & clipboard |
 

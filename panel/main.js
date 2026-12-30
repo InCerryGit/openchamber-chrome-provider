@@ -2818,6 +2818,9 @@ ${GUEST_UI_LOOK_CSS}`;
   var imeBtn = document.getElementById("btn-ime");
   var inputModeBtn = document.getElementById("btn-input-mode");
   var viewportSelect = document.getElementById("viewport-select");
+  var zoomOutBtn = document.getElementById("btn-zoom-out");
+  var zoomResetBtn = document.getElementById("btn-zoom-reset");
+  var zoomInBtn = document.getElementById("btn-zoom-in");
   var qualityBtn = document.getElementById("btn-quality");
   var downloadsBtn = document.getElementById("btn-downloads");
   var downloadsBadge = document.getElementById("downloads-badge");
@@ -2827,6 +2830,9 @@ ${GUEST_UI_LOOK_CSS}`;
   var moreForwardBtn = document.getElementById("btn-more-forward");
   var moreCopyBtn = document.getElementById("btn-more-copy");
   var moreViewportSelect = document.getElementById("more-viewport-select");
+  var moreZoomOutBtn = document.getElementById("btn-more-zoom-out");
+  var moreZoomResetBtn = document.getElementById("btn-more-zoom-reset");
+  var moreZoomInBtn = document.getElementById("btn-more-zoom-in");
   var moreQualityBtn = document.getElementById("btn-more-quality");
   var moreDownloadsBtn = document.getElementById("btn-more-downloads");
   var moreFullChromeBtn = document.getElementById("btn-more-full-chrome");
@@ -3163,6 +3169,12 @@ ${tab.url}` : label;
     imeBtn.disabled = busy;
     inputModeBtn.disabled = busy;
     viewportSelect.disabled = busy;
+    zoomOutBtn.disabled = busy;
+    zoomResetBtn.disabled = busy;
+    zoomInBtn.disabled = busy;
+    moreZoomOutBtn.disabled = busy;
+    moreZoomResetBtn.disabled = busy;
+    moreZoomInBtn.disabled = busy;
     qualityBtn.disabled = busy;
     moreBtn.disabled = busy;
     iconReload.style.display = isLoading ? "none" : "";
@@ -3215,6 +3227,19 @@ ${tab.url}` : label;
     qualityBtn.title = isHd ? "\u5F53\u524D\uFF1A\u9AD8\u6E05\u753B\u8D28 (\u70B9\u51FB\u5207\u6362\u6D41\u7545)" : "\u5F53\u524D\uFF1A\u6D41\u7545\u753B\u8D28 (\u70B9\u51FB\u5207\u6362\u9AD8\u6E05)";
     moreQualityBtn.textContent = isHd ? "\u9AD8\u6E05" : "\u6D41\u7545";
     moreQualityBtn.dataset.active = isHd ? "true" : "false";
+    const zoom = Number.isFinite(Number(state.zoomPercent)) ? Math.round(Number(state.zoomPercent)) : 100;
+    const zoomLabel = `${zoom}%`;
+    const zoomActive = zoom !== 100 ? "true" : "false";
+    zoomResetBtn.textContent = zoomLabel;
+    zoomResetBtn.dataset.active = zoomActive;
+    zoomResetBtn.disabled = busy;
+    zoomOutBtn.disabled = busy || zoom <= 50;
+    zoomInBtn.disabled = busy || zoom >= 200;
+    moreZoomResetBtn.textContent = zoomLabel;
+    moreZoomResetBtn.dataset.active = zoomActive;
+    moreZoomResetBtn.disabled = busy;
+    moreZoomOutBtn.disabled = busy || zoom <= 50;
+    moreZoomInBtn.disabled = busy || zoom >= 200;
     const unseen = state.unseenAgentTab;
     if (unseen && unseen.id && unseen.id !== state.activeTabId) {
       agentFollowBtn.dataset.visible = "true";
@@ -3571,9 +3596,37 @@ ${tab.url}` : label;
     const next = currentState?.inputMode === "scroll" ? "drag" : "scroll";
     void runAction(() => callService("POST", "/ui/input-mode", { mode: next }));
   });
+  function triggerZoom(action) {
+    void runAction(() => callService("POST", "/ui/zoom", { action }));
+  }
+  function isEditableElement(el2) {
+    if (!el2 || !(el2 instanceof HTMLElement)) {
+      return false;
+    }
+    const tag = el2.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || el2.isContentEditable;
+  }
   viewportSelect.addEventListener("change", () => {
     const mode = viewportSelect.value;
     void runAction(() => callService("POST", "/ui/viewport", { mode }));
+  });
+  zoomOutBtn.addEventListener("click", () => {
+    triggerZoom("out");
+  });
+  zoomResetBtn.addEventListener("click", () => {
+    triggerZoom("reset");
+  });
+  zoomInBtn.addEventListener("click", () => {
+    triggerZoom("in");
+  });
+  moreZoomOutBtn.addEventListener("click", () => {
+    triggerZoom("out");
+  });
+  moreZoomResetBtn.addEventListener("click", () => {
+    triggerZoom("reset");
+  });
+  moreZoomInBtn.addEventListener("click", () => {
+    triggerZoom("in");
   });
   qualityBtn.addEventListener("click", () => {
     const next = currentState?.quality === "hd" ? "smooth" : "hd";
@@ -3674,6 +3727,19 @@ ${tab.url}` : label;
       if (moreOverlay.dataset.open === "true" || downloadsOverlay.dataset.open === "true") {
         event.preventDefault();
         closeTransientOverlays();
+      }
+      return;
+    }
+    if ((event.ctrlKey || event.metaKey) && !event.altKey && !isEditableElement(event.target)) {
+      if (event.key === "=" || event.key === "+") {
+        event.preventDefault();
+        triggerZoom("in");
+      } else if (event.key === "-" || event.key === "_") {
+        event.preventDefault();
+        triggerZoom("out");
+      } else if (event.key === "0") {
+        event.preventDefault();
+        triggerZoom("reset");
       }
     }
   });

@@ -18,15 +18,67 @@ export const VIEWPORT_PRESETS = {
   desktop: { width: 1280, height: 800 },
 };
 
+export const ZOOM_LEVELS = [50, 67, 75, 80, 90, 100, 110, 125, 150, 175, 200];
+
 const MAX_CONSOLE_PROBLEMS = 50;
 const MAX_SURFACE_DIM = 1920;
 const MIN_SURFACE_DIM = 240;
+const MIN_ZOOM_WIDTH = 320;
+const MAX_ZOOM_WIDTH = 2560;
+const MIN_ZOOM_HEIGHT = 320;
+const MAX_ZOOM_HEIGHT = 2000;
 const MIN_CLIENT_DPR = 1;
 const MAX_CLIENT_DPR = 3;
 const DIALOG_AUTO_DISMISS_MS = 60_000;
 const FILE_CHOOSER_AUTO_CANCEL_MS = 120_000;
 const MAX_DOWNLOAD_HISTORY = 30;
 const DOWNLOAD_RETENTION_MS = 24 * 60 * 60 * 1000;
+
+export function normalizeZoomPercent(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) {
+    return 100;
+  }
+  const minZoom = ZOOM_LEVELS[0];
+  const maxZoom = ZOOM_LEVELS[ZOOM_LEVELS.length - 1];
+  return Math.max(minZoom, Math.min(maxZoom, Math.round(n)));
+}
+
+export function stepZoomPercent(current, direction) {
+  const cur = normalizeZoomPercent(current);
+  if (direction === 'reset') {
+    return 100;
+  }
+  if (direction === 'in') {
+    const next = ZOOM_LEVELS.find((level) => level > cur);
+    return next ?? ZOOM_LEVELS[ZOOM_LEVELS.length - 1];
+  }
+  if (direction === 'out') {
+    for (let i = ZOOM_LEVELS.length - 1; i >= 0; i -= 1) {
+      if (ZOOM_LEVELS[i] < cur) {
+        return ZOOM_LEVELS[i];
+      }
+    }
+    return ZOOM_LEVELS[0];
+  }
+  return cur;
+}
+
+export function applyZoomToViewport(baseSize, zoomPercent = 100) {
+  const baseWidth = Math.max(MIN_SURFACE_DIM, Math.round(Number(baseSize?.width) || 1280));
+  const baseHeight = Math.max(MIN_SURFACE_DIM, Math.round(Number(baseSize?.height) || 800));
+  const zoom = normalizeZoomPercent(zoomPercent);
+  if (zoom === 100) {
+    return { width: baseWidth, height: baseHeight };
+  }
+  // Inverse viewport scaling: zooming out expands the logical CSS viewport (more content fits on screen);
+  // zooming in shrinks it (larger text & controls). Zero DOM/JS injection keeps anti-bot hygiene intact.
+  const factor = zoom / 100;
+  return {
+    width: Math.max(MIN_ZOOM_WIDTH, Math.min(MAX_ZOOM_WIDTH, Math.round(baseWidth / factor))),
+    height: Math.max(MIN_ZOOM_HEIGHT, Math.min(MAX_ZOOM_HEIGHT, Math.round(baseHeight / factor))),
+  };
+}
 
 export function clampClientDpr(value) {
   const n = Number(value);
@@ -117,6 +169,7 @@ export class BrowserManager {
     // - hostSurfaceSize: logical CSS dimensions derived from rawHostSurfaceSize / clientDpr
     // - panelHintSize: initial CSS width-based hint from panel iframe before host resize arrives
     this.viewportMode = 'auto';
+    this.zoomPercent = 100;
     this.clientDpr = 1;
     this.hasHostSurfaceResize = false;
     this.rawHostSurfaceSize = null;
@@ -206,7 +259,49 @@ export class BrowserManager {
     return resolveChromeBinary({ binOverride: this.config.binOverride });
   }
 
-  resolveTargetViewportSize() {
+  shouldPreserveExternalViewport() {
+    return this.mode === 'cdp' && this.viewportMode === 'auto' && this.zoomPercent === 100;
+  }
+
+  getTabViewportSize(tab) {
+    if (this.shouldPreserveExternalViewport()) {
+      if (tab?.nativeViewport?.width > 0 && tab?.nativeViewport?.height > 0) {
+        return { width: tab.nativeViewport.width, height: tab.nativeViewport.height };
+      }
+      // Do not trust stale Playwright page.viewportSize() after Emulation.clearDeviceMetricsOverride.
+      if (tab?.viewportOverridden) {
+        return this.resolveTargetViewportSize();
+      }
+    }
+    const pageViewport = tab?.page?.viewportSize?.();
+    if (pageViewport?.width > 0 && pageViewport?.height > 0) {
+      return pageViewport;
+    }
+    if (tab?.nativeViewport?.width > 0 && tab?.nativeViewport?.height > 0) {
+      return { width: tab.nativeViewport.width, height: tab.nativeViewport.height };
+    }
+    return this.resolveTargetViewportSize();
+  }
+
+  async #restoreExternalNativeViewport(tab) {
+    try {
+      const cdp = await this.getOrCreateCdpSession(tab);
+      await cdp.send('Emulation.clearDeviceMetricsOverride');
+      const metrics = await cdp.send('Page.getLayoutMetrics').catch(() => null);
+      const cssViewport = metrics?.cssVisualViewport ?? metrics?.visualViewport ?? metrics?.cssLayoutViewport ?? metrics?.layoutViewport;
+      const width = Math.round(Number(cssViewport?.clientWidth) || 0);
+      const height = Math.round(Number(cssViewport?.clientHeight) || 0);
+      if (width > 0 && height > 0) {
+        tab.nativeViewport = { width, height };
+      }
+    } catch {
+      // Ignore if CDP session cannot clear override or query layout metrics.
+    }
+    tab.viewport = null;
+    return this.getTabViewportSize(tab);
+  }
+
+  #resolveBaseViewportSize() {
     if (this.viewportMode === 'desktop') {
       return { ...VIEWPORT_PRESETS.desktop };
     }
@@ -220,6 +315,10 @@ export class BrowserManager {
       return { ...this.panelHintSize };
     }
     return { ...this.surfaceSize };
+  }
+
+  resolveTargetViewportSize() {
+    return applyZoomToViewport(this.#resolveBaseViewportSize(), this.zoomPercent);
   }
 
   async #ensureXvfb() {
@@ -1130,17 +1229,18 @@ export class BrowserManager {
     if (!record || record.page.isClosed()) {
       return false;
     }
-    // In external CDP mode with auto viewport, keep the external Chrome window's native viewport
+    // In external CDP mode with auto viewport and 100% zoom, keep the external Chrome window's native viewport
     // instead of shrinking the user's full browser window to the sidebar preview dimensions.
-    if (this.mode === 'cdp' && this.viewportMode === 'auto') {
+    if (this.shouldPreserveExternalViewport()) {
       return false;
     }
     const target = this.resolveTargetViewportSize();
     const current = record.page.viewportSize();
-    if (current && current.width === target.width && current.height === target.height) {
+    if (current && current.width === target.width && current.height === target.height && record.viewport !== null) {
       return false;
     }
     await record.page.setViewportSize(target);
+    record.viewportOverridden = true;
     record.viewport = {
       mode: this.viewportMode === 'auto' ? this.#inferViewportMode(target.width, target.height) : this.viewportMode,
       width: target.width,
@@ -1206,9 +1306,10 @@ export class BrowserManager {
     record.ownerSessionId = ownerSessionId ?? null;
     record.openedAt = Date.now();
 
-    if (!(this.mode === 'cdp' && this.viewportMode === 'auto')) {
+    if (!this.shouldPreserveExternalViewport()) {
       const targetSize = this.resolveTargetViewportSize();
       await page.setViewportSize(targetSize).catch(() => undefined);
+      record.viewportOverridden = true;
       record.viewport = {
         mode: this.#inferViewportMode(targetSize.width, targetSize.height),
         width: targetSize.width,
@@ -1320,17 +1421,19 @@ export class BrowserManager {
 
     const tab = await this.ensureActiveTab();
     const current = tab.page.viewportSize() ?? tab.viewport;
-    if (this.viewportMode === 'auto' && this.mode !== 'cdp') {
-      if (current && current.width === dims.width && current.height === dims.height) {
-        return { width: dims.width, height: dims.height, changed: false };
+    if (this.viewportMode === 'auto' && !this.shouldPreserveExternalViewport()) {
+      const target = applyZoomToViewport(dims, this.zoomPercent);
+      if (current && current.width === target.width && current.height === target.height) {
+        return { width: target.width, height: target.height, changed: false };
       }
-      await tab.page.setViewportSize(dims);
+      await tab.page.setViewportSize(target);
+      tab.viewportOverridden = true;
       tab.viewport = {
-        mode: this.#inferViewportMode(dims.width, dims.height),
-        width: dims.width,
-        height: dims.height,
+        mode: this.#inferViewportMode(target.width, target.height),
+        width: target.width,
+        height: target.height,
       };
-      return { width: dims.width, height: dims.height, changed: true };
+      return { width: target.width, height: target.height, changed: true };
     }
 
     const activeDims = tab.page.viewportSize() ?? this.resolveTargetViewportSize();
@@ -1385,7 +1488,7 @@ export class BrowserManager {
       }
     }
 
-    if (!changed || this.viewportMode !== 'auto' || this.mode === 'cdp') {
+    if (!changed || this.viewportMode !== 'auto' || this.shouldPreserveExternalViewport()) {
       return false;
     }
     if (!this.context) {
@@ -1407,15 +1510,51 @@ export class BrowserManager {
       throw new Error(`Unsupported viewport mode "${mode}".`);
     }
     this.viewportMode = mode;
-    const target = this.resolveTargetViewportSize();
     const tab = await this.ensureActiveTab();
+    if (this.shouldPreserveExternalViewport()) {
+      return this.#restoreExternalNativeViewport(tab);
+    }
+    const target = this.resolveTargetViewportSize();
     await tab.page.setViewportSize(target);
+    tab.viewportOverridden = true;
     tab.viewport = {
       mode: mode === 'auto' ? this.#inferViewportMode(target.width, target.height) : mode,
       width: target.width,
       height: target.height,
     };
     return target;
+  }
+
+  async setZoomPercent(nextPercent) {
+    const targetZoom = normalizeZoomPercent(nextPercent);
+    const prevZoom = this.zoomPercent;
+    this.zoomPercent = targetZoom;
+
+    const tab = await this.ensureActiveTab();
+    if (this.shouldPreserveExternalViewport()) {
+      const restored = prevZoom !== 100
+        ? await this.#restoreExternalNativeViewport(tab)
+        : this.getTabViewportSize(tab);
+      return { zoomPercent: this.zoomPercent, changed: prevZoom !== targetZoom, viewport: restored };
+    }
+
+    const target = this.resolveTargetViewportSize();
+    const current = tab.page.viewportSize();
+    const viewportChanged = !current || current.width !== target.width || current.height !== target.height || tab.viewport === null;
+    if (viewportChanged) {
+      await tab.page.setViewportSize(target);
+      tab.viewportOverridden = true;
+      tab.viewport = {
+        mode: this.viewportMode === 'auto' ? this.#inferViewportMode(target.width, target.height) : this.viewportMode,
+        width: target.width,
+        height: target.height,
+      };
+    }
+    return {
+      zoomPercent: this.zoomPercent,
+      changed: prevZoom !== targetZoom || viewportChanged,
+      viewport: target,
+    };
   }
 
   async setTabViewport(record, modeOrDims) {
@@ -1566,7 +1705,7 @@ export class BrowserManager {
       // Ignore transient navigation errors.
     }
 
-    const size = active.page.viewportSize() ?? this.resolveTargetViewportSize();
+    const size = this.getTabViewportSize(active);
     return {
       mode: this.mode,
       connected: Boolean(this.context),
@@ -1582,6 +1721,7 @@ export class BrowserManager {
       loading: Boolean(active.loading),
       lastError: active.lastError,
       viewportMode: this.viewportMode,
+      zoomPercent: this.zoomPercent,
       viewport: { width: size.width, height: size.height },
       clientDpr: this.clientDpr,
       pendingDialog: this.getPendingDialog(active.id),
