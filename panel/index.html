@@ -1,0 +1,717 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Chrome</title>
+    <style>
+      *, *::before, *::after {
+        box-sizing: border-box;
+      }
+
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 76px;
+        overflow: hidden;
+        background: var(--oc-bg, transparent);
+        color: var(--oc-fg, #e5e7eb);
+        font-family: var(--oc-font, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif);
+        font-size: 12.5px;
+        user-select: none;
+      }
+
+      .chrome-bar {
+        position: relative;
+        display: flex;
+        flex-direction: column;
+        width: 100%;
+        height: 76px;
+        border-bottom: 1px solid var(--oc-border, rgba(128, 128, 128, 0.24));
+      }
+
+      /* Row 1: Tab strip (34px) */
+      .tab-row {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        height: 34px;
+        padding: 4px 6px 2px;
+        min-width: 0;
+      }
+
+      .tab-strip {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow-x: auto;
+        overflow-y: hidden;
+        scrollbar-width: none;
+      }
+
+      .tab-strip::-webkit-scrollbar {
+        display: none;
+      }
+
+      .tab-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        flex: 0 1 168px;
+        min-width: 74px;
+        max-width: 180px;
+        height: 26px;
+        padding: 0 6px 0 9px;
+        border: 1px solid transparent;
+        border-radius: calc(var(--oc-radius, 8px) - 2px);
+        background: transparent;
+        color: var(--oc-muted, rgba(160, 168, 180, 0.9));
+        font: inherit;
+        font-size: 12px;
+        cursor: pointer;
+        transition: background-color 120ms ease, color 120ms ease, border-color 120ms ease;
+      }
+
+      .tab-item:hover {
+        background: var(--oc-hover, rgba(128, 128, 128, 0.14));
+        color: var(--oc-fg, inherit);
+      }
+
+      .tab-item[data-active="true"] {
+        background: var(--oc-elevated, rgba(128, 128, 128, 0.2));
+        border-color: var(--oc-border, rgba(128, 128, 128, 0.28));
+        color: var(--oc-fg, inherit);
+        font-weight: 500;
+      }
+
+      .tab-dot {
+        flex: 0 0 auto;
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: currentColor;
+        opacity: 0.4;
+      }
+
+      .tab-item[data-active="true"] .tab-dot {
+        background: var(--oc-primary, #3b82f6);
+        opacity: 1;
+      }
+
+      .tab-item[data-agent="true"] .tab-dot {
+        background: var(--oc-info, #8b5cf6);
+        opacity: 0.9;
+      }
+
+      .tab-agent-tag {
+        flex: 0 0 auto;
+        font-size: 9.5px;
+        font-weight: 600;
+        line-height: 1;
+        padding: 2px 4px;
+        border-radius: 4px;
+        background: var(--oc-hover, rgba(139, 92, 246, 0.2));
+        color: var(--oc-info, #a78bfa);
+      }
+
+      .agent-follow-btn {
+        flex: 0 0 auto;
+        height: 24px;
+        padding: 0 7px;
+        border: 1px solid var(--oc-primary, #3b82f6);
+        border-radius: calc(var(--oc-radius, 8px) - 2px);
+        background: var(--oc-elevated, rgba(59, 130, 246, 0.16));
+        color: var(--oc-primary, #3b82f6);
+        font: inherit;
+        font-size: 11px;
+        font-weight: 500;
+        cursor: pointer;
+        white-space: nowrap;
+        display: none;
+        align-items: center;
+        gap: 4px;
+      }
+
+      .agent-follow-btn[data-visible="true"] {
+        display: inline-flex;
+      }
+
+      .agent-follow-btn:hover {
+        background: var(--oc-hover, rgba(59, 130, 246, 0.26));
+      }
+
+      .tab-item[data-loading="true"] .tab-dot {
+        width: 10px;
+        height: 10px;
+        background: transparent;
+        border: 1.8px solid var(--oc-primary, #3b82f6);
+        border-top-color: transparent;
+        opacity: 1;
+        animation: oc-spin 0.75s linear infinite;
+      }
+
+      .tab-title {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        text-align: left;
+      }
+
+      .tab-close {
+        flex: 0 0 auto;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 16px;
+        height: 16px;
+        padding: 0;
+        border: 0;
+        border-radius: 4px;
+        background: transparent;
+        color: inherit;
+        opacity: 0.55;
+        cursor: pointer;
+        font-size: 13px;
+        line-height: 1;
+      }
+
+      .tab-close:hover {
+        opacity: 1;
+        background: var(--oc-hover, rgba(128, 128, 128, 0.25));
+      }
+
+      /* Row 2: Navigation & controls (40px) */
+      .nav-row {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        height: 40px;
+        padding: 2px 6px 4px;
+        min-width: 0;
+      }
+
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        flex: 0 0 auto;
+        width: 28px;
+        height: 28px;
+        padding: 0;
+        border: 1px solid transparent;
+        border-radius: calc(var(--oc-radius, 8px) - 2px);
+        background: transparent;
+        color: var(--oc-fg, inherit);
+        cursor: pointer;
+        transition: background-color 120ms ease, opacity 120ms ease;
+      }
+
+      .btn:hover:not(:disabled) {
+        background: var(--oc-hover, rgba(128, 128, 128, 0.16));
+      }
+
+      .btn:active:not(:disabled) {
+        background: var(--oc-active, rgba(128, 128, 128, 0.24));
+      }
+
+      .btn:disabled {
+        opacity: 0.35;
+        cursor: default;
+      }
+
+      .btn svg {
+        width: 15px;
+        height: 15px;
+        pointer-events: none;
+      }
+
+      .url-box {
+        display: flex;
+        align-items: center;
+        flex: 1 1 140px;
+        min-width: 0;
+        gap: 4px;
+      }
+
+      .url-input {
+        flex: 1 1 auto;
+        width: 100%;
+        min-width: 0;
+        height: 28px;
+        padding: 0 9px;
+        border: 1px solid var(--oc-border, rgba(128, 128, 128, 0.3));
+        border-radius: calc(var(--oc-radius, 8px) - 2px);
+        background: var(--oc-elevated, rgba(128, 128, 128, 0.1));
+        color: var(--oc-fg, inherit);
+        font: inherit;
+        font-size: 12.5px;
+        outline: none;
+        user-select: text;
+      }
+
+      .url-input:focus {
+        border-color: var(--oc-focus, var(--oc-primary, #3b82f6));
+      }
+
+      .url-input[data-error="true"] {
+        border-color: var(--oc-error, #ef4444);
+      }
+
+      .pill-btn, .pill-select {
+        flex: 0 0 auto;
+        height: 28px;
+        padding: 0 8px;
+        border: 1px solid var(--oc-border, rgba(128, 128, 128, 0.3));
+        border-radius: calc(var(--oc-radius, 8px) - 2px);
+        background: var(--oc-elevated, rgba(128, 128, 128, 0.12));
+        color: var(--oc-fg, inherit);
+        font: inherit;
+        font-size: 11.5px;
+        font-weight: 500;
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        outline: none;
+        transition: background-color 120ms ease, border-color 120ms ease, opacity 120ms ease;
+      }
+
+      .pill-btn:hover:not(:disabled), .pill-select:hover:not(:disabled) {
+        background: var(--oc-hover, rgba(128, 128, 128, 0.22));
+      }
+
+      .pill-btn:disabled, .pill-select:disabled {
+        opacity: 0.45;
+        cursor: default;
+      }
+
+      .pill-btn[data-active="true"] {
+        border-color: var(--oc-primary, #3b82f6);
+        color: var(--oc-primary, #3b82f6);
+      }
+
+      .pill-btn svg {
+        width: 13px;
+        height: 13px;
+        pointer-events: none;
+      }
+
+      .pill-select {
+        padding: 0 6px;
+      }
+
+      /* Bottom 2px loading progress bar */
+      .progress-track {
+        position: absolute;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        height: 2px;
+        overflow: hidden;
+        pointer-events: none;
+        opacity: 0;
+        transition: opacity 150ms ease;
+      }
+
+      .chrome-bar[data-loading="true"] .progress-track {
+        opacity: 1;
+      }
+
+      .progress-bar {
+        width: 38%;
+        height: 100%;
+        background: var(--oc-primary, #3b82f6);
+        animation: oc-progress 1.1s ease-in-out infinite;
+      }
+
+      @keyframes oc-spin {
+        from { transform: rotate(0deg); }
+        to { transform: rotate(360deg); }
+      }
+
+      @keyframes oc-progress {
+        0% { transform: translateX(-110%); }
+        100% { transform: translateX(320%); }
+      }
+
+      /* Inline overlays (IME text input & native JS dialog) inside the 76px bar */
+      .bar-overlay {
+        position: absolute;
+        inset: 0;
+        z-index: 20;
+        display: none;
+        flex-direction: column;
+        justify-content: center;
+        gap: 4px;
+        padding: 6px 8px;
+        background: var(--oc-bg, #18181b);
+        border-bottom: 1px solid var(--oc-border, rgba(128, 128, 128, 0.3));
+      }
+
+      .bar-overlay[data-open="true"] {
+        display: flex;
+      }
+
+      .overlay-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+      }
+
+      .overlay-label {
+        flex: 0 0 auto;
+        font-size: 11.5px;
+        font-weight: 600;
+        color: var(--oc-primary, #3b82f6);
+      }
+
+      .overlay-message {
+        flex: 1 1 auto;
+        min-width: 0;
+        font-size: 12px;
+        color: var(--oc-fg, inherit);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .overlay-hint {
+        font-size: 11px;
+        color: var(--oc-muted, rgba(160, 168, 180, 0.85));
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .pill-btn[data-primary="true"] {
+        background: var(--oc-primary, #3b82f6);
+        border-color: var(--oc-primary, #3b82f6);
+        color: #ffffff;
+      }
+
+      .pill-btn[data-primary="true"]:hover:not(:disabled) {
+        opacity: 0.9;
+      }
+
+      .overlay-scroll-row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        min-width: 0;
+        overflow-x: auto;
+        scrollbar-width: none;
+      }
+
+      .overlay-scroll-row::-webkit-scrollbar {
+        display: none;
+      }
+
+      .overlay-select {
+        flex: 1 1 auto;
+        min-width: 0;
+        height: 28px;
+        padding: 0 8px;
+        border: 1px solid var(--oc-border, rgba(128, 128, 128, 0.3));
+        border-radius: calc(var(--oc-radius, 8px) - 2px);
+        background: var(--oc-elevated, rgba(128, 128, 128, 0.12));
+        color: var(--oc-fg, inherit);
+        font: inherit;
+        font-size: 12px;
+        outline: none;
+      }
+
+      .error-banner {
+        position: absolute;
+        left: 6px;
+        right: 6px;
+        bottom: 4px;
+        z-index: 30;
+        display: none;
+        align-items: center;
+        gap: 6px;
+        height: 28px;
+        padding: 0 8px;
+        border: 1px solid var(--oc-error, #ef4444);
+        border-radius: calc(var(--oc-radius, 8px) - 2px);
+        background: var(--oc-bg, #18181b);
+        color: var(--oc-error, #f87171);
+        font-size: 11.5px;
+      }
+
+      .error-banner[data-open="true"] {
+        display: flex;
+      }
+
+      .error-banner-text {
+        flex: 1 1 auto;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+
+      .badge-count {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        min-width: 15px;
+        height: 15px;
+        padding: 0 4px;
+        border-radius: 999px;
+        background: var(--oc-primary, #3b82f6);
+        color: #ffffff;
+        font-size: 10px;
+        font-weight: 600;
+        line-height: 1;
+      }
+
+      @media (max-width: 640px) {
+        .desktop-only {
+          display: none !important;
+        }
+        .tab-row {
+          height: 34px;
+          gap: 3px;
+          padding: 3px 4px 1px;
+        }
+        .nav-row {
+          height: 42px;
+          gap: 4px;
+          padding: 2px 4px 4px;
+        }
+        .btn {
+          min-width: 34px;
+          width: 34px;
+          height: 34px;
+        }
+        .tab-row .btn {
+          min-width: 28px;
+          width: 28px;
+          height: 28px;
+        }
+        .url-input {
+          height: 34px;
+          font-size: 13px;
+        }
+        .pill-btn, .pill-select {
+          height: 34px;
+          min-width: 34px;
+          padding: 0 8px;
+          font-size: 12px;
+        }
+        .bar-overlay .btn,
+        .bar-overlay .pill-btn,
+        .bar-overlay .pill-select,
+        .bar-overlay .url-input,
+        .bar-overlay .overlay-select {
+          height: 28px;
+          min-width: 28px;
+        }
+        .tab-item {
+          min-width: 68px;
+          max-width: 130px;
+          padding: 0 5px 0 7px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="chrome-bar" class="chrome-bar" data-loading="false">
+      <div class="tab-row" role="tablist" aria-label="Browser tabs">
+        <div id="tab-strip" class="tab-strip"></div>
+        <button id="btn-agent-follow" class="agent-follow-btn" type="button" data-visible="false" title="切换到 Agent 新打开的标签页">
+          AI 新标签 →
+        </button>
+        <button id="btn-new-tab" class="btn" type="button" title="新建标签页" aria-label="New tab">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="12" y1="5" x2="12" y2="19"></line>
+            <line x1="5" y1="12" x2="19" y2="12"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div class="nav-row" role="toolbar" aria-label="Browser navigation">
+        <button id="btn-back" class="btn" type="button" title="后退" aria-label="Back" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="15 18 9 12 15 6"></polyline>
+          </svg>
+        </button>
+        <button id="btn-forward" class="btn desktop-only" type="button" title="前进" aria-label="Forward" disabled>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <polyline points="9 18 15 12 9 6"></polyline>
+          </svg>
+        </button>
+        <button id="btn-reload" class="btn" type="button" title="刷新" aria-label="Reload">
+          <svg id="icon-reload" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36"></path>
+            <polyline points="21 3 21 9 15 9"></polyline>
+          </svg>
+          <svg id="icon-stop" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+
+        <div class="url-box">
+          <input
+            id="url-input"
+            class="url-input"
+            type="text"
+            inputmode="url"
+            enterkeyhint="go"
+            spellcheck="false"
+            autocomplete="off"
+            placeholder="输入网址、域名或关键词，回车前往…"
+            aria-label="Address bar"
+          />
+          <button id="btn-go" class="pill-btn desktop-only" type="button" title="前往 (Enter)" aria-label="Go">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+              <polyline points="12 5 19 12 12 19"></polyline>
+            </svg>
+            <span class="btn-go-label">前往</span>
+          </button>
+        </div>
+
+        <button id="btn-copy" class="btn desktop-only" type="button" title="复制当前网址" aria-label="Copy URL">
+          <svg id="icon-copy" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect>
+            <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+          </svg>
+          <svg id="icon-copied" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" style="display:none">
+            <polyline points="20 6 9 17 4 12"></polyline>
+          </svg>
+        </button>
+
+        <button id="btn-ime" class="pill-btn" type="button" title="本地输入文字/中文发送到页面焦点" aria-label="Type text">
+          输入
+        </button>
+
+        <button id="btn-input-mode" class="pill-btn" type="button" title="切换触控滚动/鼠标拖拽模式" aria-label="Input mode">
+          拖拽
+        </button>
+
+        <select id="viewport-select" class="pill-select desktop-only" title="视口模式" aria-label="Viewport mode">
+          <option value="auto">自适应</option>
+          <option value="desktop">桌面</option>
+          <option value="mobile">手机</option>
+        </select>
+
+        <button id="btn-quality" class="pill-btn desktop-only" type="button" title="切换画面清晰度" aria-label="Quality mode">
+          流畅
+        </button>
+
+        <button id="btn-downloads" class="pill-btn desktop-only" type="button" title="查看下载列表" aria-label="Downloads">
+          下载
+          <span id="downloads-badge" class="badge-count" style="display:none">0</span>
+        </button>
+
+        <button id="btn-more" class="btn" type="button" title="更多操作与标签列表" aria-label="More options">
+          <svg viewBox="0 0 24 24" fill="currentColor">
+            <circle cx="5" cy="12" r="2"></circle>
+            <circle cx="12" cy="12" r="2"></circle>
+            <circle cx="19" cy="12" r="2"></circle>
+          </svg>
+        </button>
+      </div>
+
+      <div id="more-overlay" class="bar-overlay" data-open="false" role="dialog" aria-label="更多操作">
+        <div class="overlay-scroll-row">
+          <button id="btn-more-forward" class="pill-btn" type="button" title="前进">前进</button>
+          <button id="btn-more-copy" class="pill-btn" type="button" title="复制当前网址">复制网址</button>
+          <select id="more-viewport-select" class="pill-select" title="视口模式" aria-label="Viewport mode">
+            <option value="auto">自适应</option>
+            <option value="desktop">桌面</option>
+            <option value="mobile">手机</option>
+          </select>
+          <button id="btn-more-quality" class="pill-btn" type="button" title="切换清晰度">流畅</button>
+          <button id="btn-more-downloads" class="pill-btn" type="button" title="下载列表">下载</button>
+          <button id="btn-more-close-others" class="pill-btn" type="button" title="关闭除当前外的所有标签页">关其他</button>
+          <button id="btn-more-close" class="btn" type="button" title="关闭 (Esc)" aria-label="Close">✕</button>
+        </div>
+        <div class="overlay-row">
+          <span class="overlay-label">标签</span>
+          <select id="more-tab-select" class="overlay-select" aria-label="Switch tab"></select>
+        </div>
+      </div>
+
+      <div id="downloads-overlay" class="bar-overlay" data-open="false" role="dialog" aria-label="下载列表">
+        <div class="overlay-row">
+          <span class="overlay-label">下载</span>
+          <select id="downloads-select" class="overlay-select" aria-label="Downloaded files"></select>
+          <button id="btn-dl-save" class="pill-btn" type="button" data-primary="true" title="尝试保存到本地设备">保存</button>
+          <button id="btn-dl-copy-path" class="pill-btn" type="button" title="复制宿主机文件路径">复制路径</button>
+          <button id="btn-dl-clear" class="pill-btn" type="button" title="清空已完成下载">清空</button>
+          <button id="btn-dl-close" class="btn" type="button" title="关闭 (Esc)" aria-label="Close">✕</button>
+        </div>
+        <div id="downloads-hint" class="overlay-hint">暂无下载记录</div>
+      </div>
+
+      <div id="upload-overlay" class="bar-overlay" data-open="false" role="dialog" aria-label="上传文件到网页">
+        <div class="overlay-row">
+          <span class="overlay-label">上传</span>
+          <span id="upload-message" class="overlay-message">网页请求选择本地文件</span>
+          <input id="upload-file-input" type="file" style="display:none" />
+          <button id="btn-upload-pick" class="pill-btn" type="button" data-primary="true">选择文件</button>
+          <button id="btn-upload-cancel" class="pill-btn" type="button">取消</button>
+        </div>
+        <div id="upload-hint" class="overlay-hint">选择本地文件后将传至远程 Chrome 表单（单文件上限 64 MiB）</div>
+      </div>
+
+      <div id="error-banner" class="error-banner" data-open="false" role="status">
+        <span id="error-banner-text" class="error-banner-text"></span>
+        <button id="btn-error-dismiss" class="btn" type="button" title="关闭错误提示" aria-label="Dismiss error">✕</button>
+      </div>
+
+      <div id="ime-overlay" class="bar-overlay" data-open="false" role="dialog" aria-label="输入文字到页面">
+        <div class="overlay-row">
+          <span class="overlay-label">输入</span>
+          <input
+            id="ime-input"
+            class="url-input"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="输入中文或粘贴文本，发送到远程页面当前焦点…"
+            aria-label="Text to send"
+          />
+          <button id="btn-ime-send" class="pill-btn" type="button" data-primary="true" title="发送文字 (Enter)">发送</button>
+          <button id="btn-ime-enter" class="pill-btn" type="button" title="发送并按回车 (Shift+Enter)">发送↵</button>
+          <button id="btn-ime-close" class="btn" type="button" title="关闭 (Esc)" aria-label="Close">✕</button>
+        </div>
+        <div class="overlay-hint">支持中文拼音选词与手机软键盘；发送后自动清空，不保存历史。</div>
+      </div>
+
+      <div id="dialog-overlay" class="bar-overlay" data-open="false" role="alertdialog" aria-label="页面对话框">
+        <div class="overlay-row">
+          <span id="dialog-type" class="overlay-label">提示</span>
+          <span id="dialog-message" class="overlay-message"></span>
+        </div>
+        <div class="overlay-row">
+          <input
+            id="dialog-prompt-input"
+            class="url-input"
+            type="text"
+            autocomplete="off"
+            style="display:none"
+            aria-label="Dialog prompt input"
+          />
+          <button id="btn-dialog-ok" class="pill-btn" type="button" data-primary="true">确定</button>
+          <button id="btn-dialog-cancel" class="pill-btn" type="button">取消</button>
+        </div>
+      </div>
+
+      <div class="progress-track" aria-hidden="true">
+        <div class="progress-bar"></div>
+      </div>
+    </div>
+
+    <script src="./main.js"></script>
+  </body>
+</html>

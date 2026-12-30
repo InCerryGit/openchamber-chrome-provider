@@ -1,0 +1,13 @@
+# Dependencies
+node_modules/
+
+# Logs and runtime data
+*.log
+npm-debug.log*
+/tmp/
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

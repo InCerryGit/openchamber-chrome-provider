@@ -1,0 +1,88 @@
+{
+  "name": "openchamber-chrome-provider",
+  "version": "1.0.0",
+  "description": "Persistent Linux/macOS Google Chrome browser provider and shared surface extension for OpenChamber.",
+  "author": "InCerryGit",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/InCerryGit/openchamber-chrome-provider.git"
+  },
+  "homepage": "https://github.com/InCerryGit/openchamber-chrome-provider#readme",
+  "bugs": {
+    "url": "https://github.com/InCerryGit/openchamber-chrome-provider/issues"
+  },
+  "type": "module",
+  "keywords": [
+    "openchamber",
+    "openchamber-extension",
+    "browser-provider",
+    "chrome",
+    "playwright",
+    "shared-surface",
+    "remote-browser"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "files": [
+    "panel/index.html",
+    "panel/main.js",
+    "service/main.js",
+    "src/",
+    "scripts/",
+    "icon.svg",
+    "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test tests/unit.test.mjs",
+    "test:e2e": "node --test tests/e2e.test.mjs",
+    "verify": "npm run build && npm test"
+  },
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.12.0"
+    },
+    "contributes": {
+      "panel": {
+        "id": "chrome-provider",
+        "name": "Chrome",
+        "icon": "icon.svg",
+        "entry": "panel/index.html",
+        "dock": "top",
+        "size": 76,
+        "mobile": true
+      },
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host",
+        "provides": [
+          "browser"
+        ],
+        "surface": true,
+        "permissions": {
+          "exec": [
+            "google-chrome-stable",
+            "google-chrome",
+            "chromium",
+            "chromium-browser",
+            "Xvfb"
+          ]
+        }
+      },
+      "attach": false
+    }
+  },
+  "dependencies": {
+    "@openchamber/sdk": "^2.12.1",
+    "playwright-core": "^1.52.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
